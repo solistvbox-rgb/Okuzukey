@@ -8,3 +8,9 @@ obj/
 .idea/
 *.user
 *.suo
+
+# Environment files (secrets)
+.env
+.env.*
+!.env.example
+!.env.template
