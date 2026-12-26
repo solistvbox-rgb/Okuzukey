@@ -133,25 +133,25 @@ namespace Emby.Okuzukey
         /// <summary>
         /// Registers the plugin's dashboard configuration page(s) with Emby.
         /// </summary>
-        /// <returns>The configuration page (configPage.html) together with its controller script (configPage.js), as Emby 4.10 expects it.</returns>
+        /// <returns>A small loader page (loader.html, loader.js) and the real settings page it loads
+        /// (configPage.html, configPage.js); loader.js explains why.</returns>
         public IEnumerable<PluginPageInfo> GetPages()
         {
+            var folder = GetType().Namespace + ".Configuration.";
             return new[]
             {
                 new PluginPageInfo
                 {
-                    Name = "OkuzukeySettings",
-                    EmbeddedResourcePath = string.Format("{0}.Configuration.configPage.html", GetType().Namespace),
+                    Name = "okuzukey",
+                    EmbeddedResourcePath = folder + "loader.html",
                     EnableInMainMenu = true,
                     // Material Icons ligature name shown next to the entry in the dashboard's
                     // main menu, replacing the generic default folder icon.
                     MenuIcon = "auto_stories"
                 },
-                new PluginPageInfo
-                {
-                    Name = "okuzukeysettingsjs",
-                    EmbeddedResourcePath = string.Format("{0}.Configuration.configPage.js", GetType().Namespace)
-                }
+                new PluginPageInfo { Name = "okuzukeyloader", EmbeddedResourcePath = folder + "loader.js" },
+                new PluginPageInfo { Name = "okuzukeyform", EmbeddedResourcePath = folder + "configPage.html" },
+                new PluginPageInfo { Name = "okuzukeyformjs", EmbeddedResourcePath = folder + "configPage.js" }
             };
         }
 

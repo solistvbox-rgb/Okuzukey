@@ -12,14 +12,17 @@
     <Description>Okuzukey – modular metadata plugin for books, comics, manga and light novels for Emby Server.</Description>
     <Copyright>Copyright © SoliFlix</Copyright>
 
-    <Version>1.0.2.2</Version>
-    <AssemblyVersion>1.0.2.2</AssemblyVersion>
-    <FileVersion>1.0.2.2</FileVersion>
+    <Version>1.0.2.3</Version>
+    <AssemblyVersion>1.0.2.3</AssemblyVersion>
+    <FileVersion>1.0.2.3</FileVersion>
 
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
     <Deterministic>true</Deterministic>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+
+    <!-- Only the DLL is installed and published, so a Release build creates no .pdb. -->
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
 
     <!-- Prevents a .deps.json manifest from being generated - Emby's plugin loader has no use
          for one (it is not a "dotnet run"-style host that resolves dependencies through it), so
@@ -37,21 +40,17 @@
          (BasePlugin, IHasWebPages, PluginPageInfo, BasePluginConfiguration,
          IApplicationPaths, IXmlSerializer, ILogger, IHttpClient, Book entity, etc.).
 
-         Deliberately version 4.9.1.90 (instead of the newer package 4.10.0.24-beta2): a
-         netstandard2.0 DLL compiled against 4.9.1.90 also loads in newer Emby Server versions
-         (4.10, 4.11). If problems occur at runtime, switch here to "4.10.0.24-beta2"
-         (<PackageReference Include="MediaBrowser.Server.Core" Version="4.10.0.24-beta2" />). -->
+         Deliberately version 4.9.1.90: a netstandard2.0 DLL compiled against it also loads in
+         newer Emby Server versions (4.10, 4.11). -->
     <PackageReference Include="MediaBrowser.Server.Core" Version="4.9.1.90" ExcludeAssets="runtime" />
 
-    <!-- Used by ComicInfoProvider/EmbeddedCoverExtractor to read .cbr (RAR) comic/manga archives
-         (.cbz alone would only need the .NET BCL's System.IO.Compression, no extra dependency).
-         Deliberately pinned to exactly "0.33.0" - the same version Emby Server itself already
-         ships as system\SharpCompress.dll - and ExcludeAssets="runtime" so this plugin ships with
-         zero bundled DLLs of its own, relying entirely on the host's copy, at the cost of an
-         older SharpCompress API (RarArchive.Open(path), not the newer OpenArchive(path)) and a
-         known but here-inapplicable CVE (path traversal in WriteToDirectory(), which this plugin
-         never calls - archives are never extracted to disk). If Emby's own bundled version ever
-         changes, this pin must be updated to match exactly, or plugin loading fails. -->
+    <!-- Used by Helpers/ComicArchive.cs to read RAR comic archives (ZIP only needs the .NET BCL's
+         System.IO.Compression). ExcludeAssets="runtime": the plugin ships no DLL of its own and uses
+         the copy Emby Server brings - 0.33.0 in Emby 4.10, 0.50.12 in the 4.11 beta since 4.11.0.27
+         at the latest. Compiled against 0.33.0; the factory method that was renamed in between is
+         looked up at runtime, see ComicArchive.OpenRar. Only call members that exist in both
+         versions. The known CVE of 0.33.0 (path traversal in WriteToDirectory()) does not apply,
+         since archives are never extracted to disk. -->
     <PackageReference Include="SharpCompress" Version="0.33.0" ExcludeAssets="runtime" />
 
     <!-- Suppresses NuGet audit warning NU1902 for exactly this one SharpCompress advisory (the
@@ -81,6 +80,8 @@
          resource name. -->
     <EmbeddedResource Include="Configuration\configPage.html" />
     <EmbeddedResource Include="Configuration\configPage.js" />
+    <EmbeddedResource Include="Configuration\loader.html" />
+    <EmbeddedResource Include="Configuration\loader.js" />
 
     <!-- Plugin logo shown in the Emby dashboard's plugin catalog/list, served via
          Plugin.GetThumbImage() (IHasThumbImage). -->

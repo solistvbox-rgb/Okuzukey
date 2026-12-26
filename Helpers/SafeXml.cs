@@ -12,7 +12,7 @@ namespace Emby.Okuzukey.Helpers
     /// .NET's default <c>XDocument</c> parsing does process an inline DTD: external entities are
     /// not resolved and an entity bomb is stopped by .NET's built-in 10-million-character limit,
     /// but internal entities are expanded. Real OPF, NFO and
-    /// ComicInfo.xml files never need a DTD, so it is now ignored altogether
+    /// ComicInfo.xml files never need a DTD, so it is ignored altogether
     /// (<see cref="DtdProcessing.Ignore"/> rather than <c>Prohibit</c>, so a file that merely carries
     /// a harmless <c>&lt;!DOCTYPE&gt;</c> line still parses; any entity it would declare is then
     /// undefined and its use is an <see cref="XmlException"/>, i.e. the file is skipped).
@@ -29,18 +29,65 @@ namespace Emby.Okuzukey.Helpers
             };
         }
 
+        /// <summary>
+        /// Declares the usual OPF prefixes in advance: some EPUBs use e.g. <c>opf:role</c> without
+        /// declaring the prefix, and the whole document would be rejected. A declaration in the
+        /// file itself takes precedence.
+        /// </summary>
+        private static XmlParserContext CreateContext()
+        {
+            var namespaces = new XmlNamespaceManager(new NameTable());
+            namespaces.AddNamespace("opf", "http://www.idpf.org/2007/opf");
+            namespaces.AddNamespace("dc", "http://purl.org/dc/elements/1.1/");
+            namespaces.AddNamespace("dcterms", "http://purl.org/dc/terms/");
+            namespaces.AddNamespace("xsi", "http://www.w3.org/2001/XMLSchema-instance");
+            return new XmlParserContext(null, namespaces, null, XmlSpace.None);
+        }
+
+        /// <summary>
+        /// Deepest element nesting accepted; real files need fewer than ten levels. Loading time grows
+        /// with the square of the depth, so a crafted file of a few MB could block the scan for minutes.
+        /// </summary>
+        private const int MaxDepth = 200;
+
+        /// <summary>Throws <see cref="XmlException"/> as soon as the nesting exceeds <see cref="MaxDepth"/>.</summary>
+        private static void CheckDepth(XmlReader reader)
+        {
+            while (reader.Read())
+            {
+                if (reader.Depth > MaxDepth)
+                {
+                    throw new XmlException("The XML elements are nested too deeply.");
+                }
+            }
+        }
+
         public static XDocument Parse(string text)
         {
             using (var stringReader = new StringReader(text))
-            using (var reader = XmlReader.Create(stringReader, CreateSettings()))
+            using (var reader = XmlReader.Create(stringReader, CreateSettings(), CreateContext()))
+            {
+                CheckDepth(reader);
+            }
+
+            using (var stringReader = new StringReader(text))
+            using (var reader = XmlReader.Create(stringReader, CreateSettings(), CreateContext()))
             {
                 return XDocument.Load(reader, LoadOptions.None);
             }
         }
 
+        /// <param name="stream">A seekable stream (file or memory); it is read twice.</param>
         public static XDocument Load(Stream stream)
         {
-            using (var reader = XmlReader.Create(stream, CreateSettings()))
+            var start = stream.Position;
+            using (var reader = XmlReader.Create(stream, CreateSettings(), CreateContext()))
+            {
+                CheckDepth(reader);
+            }
+
+            stream.Position = start;
+            using (var reader = XmlReader.Create(stream, CreateSettings(), CreateContext()))
             {
                 return XDocument.Load(reader, LoadOptions.None);
             }
@@ -63,9 +110,8 @@ namespace Emby.Okuzukey.Helpers
         public static string ReadAllTextBounded(string path)
         {
             using (var stream = OpenBoundedFile(path))
-            using (var reader = new StreamReader(stream, true))
             {
-                return reader.ReadToEnd();
+                return BoundedReader.ReadAllXmlText(stream, BoundedReader.MaxXmlBytes);
             }
         }
 

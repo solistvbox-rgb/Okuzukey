@@ -22,9 +22,8 @@ namespace Emby.Okuzukey.Helpers
     /// directly. It is configurable because the right value depends on the Komga hardware.
     /// </para>
     /// <para>
-    /// No HTTPS enforcement: unlike the public APIs (where <c>HttpHelper.EnsureHttps</c> upgrades
-    /// every URL), Komga is commonly self-hosted on a local network without a TLS certificate, so
-    /// the URL is used exactly as configured (<c>PluginConfiguration.KomgaBaseUrl</c>), whether
+    /// No HTTPS enforcement: Komga is commonly self-hosted on a local network without a TLS
+    /// certificate, so the URL is used exactly as configured (<c>PluginConfiguration.KomgaBaseUrl</c>), whether
     /// <c>http://</c> or <c>https://</c>.
     /// </para>
     /// </remarks>
@@ -60,8 +59,12 @@ namespace Emby.Okuzukey.Helpers
         /// </summary>
         private static readonly TimeSpan CircuitCooldown = TimeSpan.FromSeconds(20);
 
-        /// <summary>Minimum time between two dialogs/warnings of the same kind, independent of the cooldown.</summary>
-        private static readonly TimeSpan NotifyInterval = TimeSpan.FromMinutes(2);
+        /// <summary>
+        /// A dialog/warning is only repeated after no error of the same kind has occurred for this
+        /// long. A scan that runs for hours without Komga therefore shows one dialog, while a new
+        /// attempt later shows it again.
+        /// </summary>
+        private static readonly TimeSpan NotifyQuietPeriod = TimeSpan.FromMinutes(10);
 
         private static int _consecutiveFailures;
         private static long _circuitOpenUntilTicks;
@@ -161,17 +164,14 @@ namespace Emby.Okuzukey.Helpers
         }
 
         /// <summary>
-        /// True at most once per <see cref="NotifyInterval"/> per <paramref name="untilTicks"/>
-        /// field: a wrong API key answers every request with 401/403 immediately (fast, so no
-        /// circuit breaker needed), but one warning and one dialog per scan is enough instead of one
-        /// per request.
+        /// True for the first error of a kind (one <paramref name="untilTicks"/> field each), then
+        /// false until <see cref="NotifyQuietPeriod"/> has passed without another one. A wrong API key,
+        /// for example, is answered with 401/403 for every single request.
         /// </summary>
         private static bool TryClaimWindow(ref long untilTicks)
         {
             var now = DateTime.UtcNow.Ticks;
-            var until = Interlocked.Read(ref untilTicks);
-            return now >= until
-                   && Interlocked.CompareExchange(ref untilTicks, now + NotifyInterval.Ticks, until) == until;
+            return now >= Interlocked.Exchange(ref untilTicks, now + NotifyQuietPeriod.Ticks);
         }
 
         private static bool ShouldReportAuthRejection()
@@ -221,7 +221,12 @@ namespace Emby.Okuzukey.Helpers
         /// </summary>
         private static HttpClient CreateClient()
         {
-            var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+            var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+            {
+                // HttpClient's own default of 100 s would silently cap a longer configured timeout;
+                // every request has its own timeout, see SendCoreAsync.
+                Timeout = Timeout.InfiniteTimeSpan
+            };
             client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
             client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*", 0.1));
@@ -243,12 +248,14 @@ namespace Emby.Okuzukey.Helpers
         }
 
         /// <summary>
-        /// Sends a <c>GET</c> request to <paramref name="url"/> with the <c>X-API-Key</c> header
+        /// Sends a request to <paramref name="url"/> with the <c>X-API-Key</c> header
         /// and returns the response body as a string, or <c>null</c> on any failure (timeout,
         /// non-success status code, network error, oversized response). Never throws except on
         /// cooperative cancellation via <paramref name="cancellationToken"/>.
         /// </summary>
-        public static Task<string> GetStringAsync(string url, string apiKey, int timeoutSeconds, ILogger logger, CancellationToken cancellationToken)
+        /// <param name="onErrorStatus">Called with the status code if Komga answered with an error, to tell e.g. "does not exist" (404) from other failures.</param>
+        /// <param name="jsonBody">If set, sent as a <c>POST</c> with this body; otherwise the request is a <c>GET</c>.</param>
+        public static Task<string> GetStringAsync(string url, string apiKey, int timeoutSeconds, ILogger logger, CancellationToken cancellationToken, Action<int> onErrorStatus = null, string jsonBody = null)
         {
             return SendAsync(url, apiKey, timeoutSeconds, logger, cancellationToken, async (response, token) =>
             {
@@ -257,7 +264,7 @@ namespace Emby.Okuzukey.Helpers
                 {
                     return reader.ReadToEnd();
                 }
-            });
+            }, onErrorStatus, jsonBody);
         }
 
         /// <summary>
@@ -307,7 +314,7 @@ namespace Emby.Okuzukey.Helpers
             return Encoding.UTF8;
         }
 
-        private static async Task<T> SendAsync<T>(string url, string apiKey, int timeoutSeconds, ILogger logger, CancellationToken cancellationToken, Func<HttpResponseMessage, CancellationToken, Task<T>> readBody)
+        private static async Task<T> SendAsync<T>(string url, string apiKey, int timeoutSeconds, ILogger logger, CancellationToken cancellationToken, Func<HttpResponseMessage, CancellationToken, Task<T>> readBody, Action<int> onErrorStatus = null, string jsonBody = null)
             where T : class
         {
             if (string.IsNullOrWhiteSpace(url) || !TryEnter(out var isProbe))
@@ -317,7 +324,7 @@ namespace Emby.Okuzukey.Helpers
 
             try
             {
-                return await SendCoreAsync(url, apiKey, timeoutSeconds, logger, cancellationToken, readBody).ConfigureAwait(false);
+                return await SendCoreAsync(url, apiKey, timeoutSeconds, logger, cancellationToken, readBody, onErrorStatus, jsonBody).ConfigureAwait(false);
             }
             finally
             {
@@ -333,7 +340,7 @@ namespace Emby.Okuzukey.Helpers
         /// headers were covered (<see cref="HttpCompletionOption.ResponseHeadersRead"/>), so a
         /// server that stalled mid-body could hang a library scan indefinitely.
         /// </summary>
-        private static async Task<T> SendCoreAsync<T>(string url, string apiKey, int timeoutSeconds, ILogger logger, CancellationToken cancellationToken, Func<HttpResponseMessage, CancellationToken, Task<T>> readBody)
+        private static async Task<T> SendCoreAsync<T>(string url, string apiKey, int timeoutSeconds, ILogger logger, CancellationToken cancellationToken, Func<HttpResponseMessage, CancellationToken, Task<T>> readBody, Action<int> onErrorStatus = null, string jsonBody = null)
             where T : class
         {
             var effectiveTimeout = timeoutSeconds > 0 ? timeoutSeconds : 30;
@@ -348,13 +355,18 @@ namespace Emby.Okuzukey.Helpers
                     return null;
                 }
 
-                using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+                using (var request = new HttpRequestMessage(jsonBody == null ? HttpMethod.Get : HttpMethod.Post, url))
                 using (var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(effectiveTimeout)))
                 using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token))
                 {
                     if (!string.IsNullOrWhiteSpace(apiKey))
                     {
                         request.Headers.TryAddWithoutValidation("X-API-Key", apiKey);
+                    }
+
+                    if (jsonBody != null)
+                    {
+                        request.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
                     }
 
                     HttpResponseMessage response;
@@ -394,6 +406,7 @@ namespace Emby.Okuzukey.Helpers
                         }
 
                         LogUnsuccessfulResponse(response, url, logger);
+                        onErrorStatus?.Invoke((int)response.StatusCode);
                         return null;
                     }
                 }

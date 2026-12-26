@@ -25,11 +25,10 @@ namespace Emby.Okuzukey.Providers.Local
     /// </summary>
     /// <remarks>
     /// <para>
-    /// <c>metadata.opf</c> is searched first (Calibre's default file name for a book in
-    /// its own directory). <c>content.opf</c> is additionally supported as a compatibility fallback,
-    /// the generic OPF file name that other tools (e.g. the EPUB container
-    /// itself) also use. Unlike NFO files, OPF has no file-name-specific
-    /// variant, since Calibre always creates a separate directory per book.
+    /// <c>[book].opf</c> (named like the book file) is searched first, then - only if the folder
+    /// contains no other book - <c>metadata.opf</c> (Calibre's default file name for a book in its
+    /// own directory) and <c>content.opf</c> (the generic name other tools use). See
+    /// <see cref="SidecarFiles"/>.
     /// </para>
     /// <para>
     /// <b>Embedded EPUB OPF fallback:</b>
@@ -52,17 +51,11 @@ namespace Emby.Okuzukey.Providers.Local
     /// for the local element name when the result list is empty.
     /// </para>
     /// <para>
-    /// The <see cref="Order"/> value is deliberately above that of <c>NfoBookProvider</c>, so that an
-    /// existing NFO file always takes precedence over an OPF file (both are local sources,
-    /// the priority among them is controlled by the Order values). A missing or
-    /// malformed OPF never aborts - analogous to NfoBookProvider - the
-    /// library scan.
+    /// A missing or malformed OPF never aborts the library scan.
     /// </para>
     /// </remarks>
-    public class OpfBookProvider : ILocalMetadataProvider<Book>, IHasOrder
+    public class OpfBookProvider : ILocalMetadataProvider<Book>, IHasItemChangeMonitor, IHasOrder
     {
-        /// <summary>OPF file names in check order: Calibre default first.</summary>
-        private static readonly string[] OpfFileNames = { "metadata.opf", "content.opf" };
 
         /// <summary>Dublin Core namespace in which the core bibliographic OPF fields live.</summary>
         private static readonly XNamespace DcNamespace = "http://purl.org/dc/elements/1.1/";
@@ -113,6 +106,12 @@ namespace Emby.Okuzukey.Providers.Local
         /// </summary>
         public int Order => 0;
 
+        /// <summary>Lets a normal library scan pick up a sidecar file that was added or edited later.</summary>
+        public bool HasChanged(BaseItem item, LibraryOptions libraryOptions, IDirectoryService directoryService)
+        {
+            return SidecarFiles.HasNewerOpfFile(directoryService, item);
+        }
+
         /// <inheritdoc />
         public Task<MetadataResult<Book>> GetMetadata(
             ItemInfo info,
@@ -122,10 +121,10 @@ namespace Emby.Okuzukey.Providers.Local
         {
             var result = new MetadataResult<Book> { HasMetadata = false, People = new List<PersonInfo>() };
 
-            FileSystemMetadata opfFile;
+            string opfFile;
             try
             {
-                opfFile = FindOpfFile(info.Path);
+                opfFile = SidecarFiles.FindOpfFiles(_fileSystem, directoryService, info.Path).FirstOrDefault();
             }
             catch (Exception ex)
             {
@@ -140,9 +139,9 @@ namespace Emby.Okuzukey.Providers.Local
             {
                 XDocument document;
 
-                if (opfFile != null && opfFile.Exists)
+                if (opfFile != null)
                 {
-                    source = opfFile.FullName;
+                    source = opfFile;
                     document = SafeXml.LoadFile(source);
                 }
                 else if (string.Equals(Path.GetExtension(info.Path), ".epub", StringComparison.OrdinalIgnoreCase))
@@ -209,46 +208,6 @@ namespace Emby.Okuzukey.Providers.Local
         }
 
         /// <summary>
-        /// Finds the OPF file belonging to the item in the item directory (or in the parent
-        /// directory if the item itself is a file).
-        /// </summary>
-        /// <param name="itemPath">Path of the book file or book directory, as passed by
-        /// Emby via <see cref="ItemInfo.Path"/>.</param>
-        /// <returns>The OPF file found, or <c>null</c> if none of the candidates
-        /// exists or the directory path could not be determined.</returns>
-        private FileSystemMetadata FindOpfFile(string itemPath)
-        {
-            if (string.IsNullOrEmpty(itemPath))
-            {
-                return null;
-            }
-
-            var itemInfo = _fileSystem.GetFileSystemInfo(itemPath);
-
-            var directoryInfo = itemInfo.IsDirectory
-                ? itemInfo
-                : _fileSystem.GetDirectoryInfo(Path.GetDirectoryName(itemPath));
-
-            if (directoryInfo == null || !directoryInfo.Exists)
-            {
-                return null;
-            }
-
-            var directoryPath = directoryInfo.FullName;
-
-            foreach (var candidateName in OpfFileNames)
-            {
-                var candidateFile = _fileSystem.GetFileInfo(Path.Combine(directoryPath, candidateName));
-                if (candidateFile.Exists)
-                {
-                    return candidateFile;
-                }
-            }
-
-            return null;
-        }
-
-        /// <summary>
         /// Transfers the recognized fields of an already-loaded OPF document (from a sidecar
         /// file, from an embedded EPUB OPF, or - see
         /// <see cref="Helpers.SidecarMetadataReader"/> - as a gap-filling source for
@@ -292,28 +251,30 @@ namespace Emby.Okuzukey.Providers.Local
             }
 
             // Release date / year
-            var dateText = GetFirstDcValue(document, "date");
-            if (!string.IsNullOrWhiteSpace(dateText))
+            foreach (var dateText in GetPublicationDates(document))
             {
-                if (DateTime.TryParse(
-                        dateText,
-                        CultureInfo.InvariantCulture,
-                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                        out var premiereDate))
+                if (MetadataDate.TryParse(dateText, out var premiereDate))
                 {
-                    book.PremiereDate = premiereDate;
-                    book.ProductionYear = premiereDate.Year;
+                    if (!premiereDate.HasValue)
+                    {
+                        // Calibre's placeholder for "no date" - see whether there is another one.
+                        continue;
+                    }
+
+                    book.PremiereDate = premiereDate.Value;
+                    book.ProductionYear = premiereDate.Value.Year;
+                    break;
                 }
-                else if (int.TryParse(dateText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var yearOnly)
-                         && yearOnly > 0)
+
+                if (int.TryParse(dateText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var yearOnly)
+                    && MetadataDate.IsPlausibleYear(yearOnly))
                 {
                     // Some OPF files contain only a plain year in <dc:date>.
                     book.ProductionYear = yearOnly;
+                    break;
                 }
-                else
-                {
-                    logger.Warn("[Okuzukey] Could not interpret date '{0}' in '{1}'.", dateText, source);
-                }
+
+                logger.Warn("[Okuzukey] Could not interpret date '{0}' in '{1}'.", MetadataLimits.Truncate(dateText, 100), source);
             }
 
             // Subjects / Genres
@@ -328,7 +289,7 @@ namespace Emby.Okuzukey.Providers.Local
             // Authors and other contributors (dc:creator, possibly with opf:role)
             foreach (var creatorElement in GetDcElements(document, "creator"))
             {
-                var creatorName = creatorElement.Value?.Trim();
+                var creatorName = MetadataLimits.GetText(creatorElement).Trim();
                 if (string.IsNullOrWhiteSpace(creatorName))
                 {
                     continue;
@@ -353,7 +314,7 @@ namespace Emby.Okuzukey.Providers.Local
             // Identifiers: dc:identifier with opf:scheme attribute (ISBN, AMAZON, GOOGLE, GOODREADS, ...)
             foreach (var identifierElement in GetDcElements(document, "identifier"))
             {
-                var value = identifierElement.Value?.Trim();
+                var value = MetadataLimits.GetText(identifierElement).Trim();
                 if (string.IsNullOrWhiteSpace(value))
                 {
                     continue;
@@ -377,7 +338,7 @@ namespace Emby.Okuzukey.Providers.Local
                 }
             }
 
-            // Calibre-specific extra fields: series, series index, rating.
+            // Calibre-specific extra fields: series index, rating (Book has no field for the series name).
 
             var seriesIndexText = GetCalibreMetaContent(document, "calibre:series_index");
             if (!string.IsNullOrWhiteSpace(seriesIndexText)
@@ -476,13 +437,38 @@ namespace Emby.Okuzukey.Providers.Local
         }
 
         /// <summary>
-        /// Returns the (trimmed) value of the first Dublin Core element with the given
+        /// Returns the (trimmed) value of the first non-empty Dublin Core element with the given
         /// local name, or <c>null</c> if none was found.
         /// </summary>
         private static string GetFirstDcValue(XDocument document, string localName)
         {
-            var element = GetDcElements(document, localName).FirstOrDefault(e => !string.IsNullOrWhiteSpace(e.Value));
-            return element?.Value.Trim();
+            return GetDcElements(document, localName)
+                .Select(e => MetadataLimits.GetText(e).Trim())
+                .FirstOrDefault(v => v.Length > 0);
+        }
+
+        /// <summary>
+        /// Returns the <c>dc:date</c> values that can be the publication date, best first. EPUB2 files
+        /// often carry several, marked by <c>opf:event</c>: <c>publication</c> is preferred, then dates
+        /// without an event; any other event (<c>creation</c>, <c>modification</c>, ...) describes the
+        /// e-book file, not the book, and is ignored.
+        /// </summary>
+        private static IEnumerable<string> GetPublicationDates(XDocument document)
+        {
+            var dates = GetDcElements(document, "date")
+                .Select(e => new { Text = MetadataLimits.GetText(e).Trim(), Event = GetOpfAttributeValue(e, "event")?.Trim() })
+                .Where(d => d.Text.Length > 0)
+                .ToList();
+
+            return dates.Where(d => IsPublicationEvent(d.Event))
+                .Concat(dates.Where(d => string.IsNullOrEmpty(d.Event)))
+                .Select(d => d.Text);
+        }
+
+        private static bool IsPublicationEvent(string value)
+        {
+            return string.Equals(value, "publication", StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(value, "original-publication", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -493,8 +479,8 @@ namespace Emby.Okuzukey.Providers.Local
         private static IEnumerable<string> GetDcValues(XDocument document, string localName)
         {
             return GetDcElements(document, localName)
-                .Where(e => !string.IsNullOrWhiteSpace(e.Value))
-                .Select(e => e.Value.Trim())
+                .Select(e => MetadataLimits.GetText(e).Trim())
+                .Where(v => v.Length > 0)
                 .Distinct(StringComparer.OrdinalIgnoreCase);
         }
 
@@ -507,13 +493,15 @@ namespace Emby.Okuzukey.Providers.Local
         /// </summary>
         private static IEnumerable<XElement> GetDcElements(XDocument document, string localName)
         {
-            var namespaced = document.Descendants(DcNamespace + localName).ToList();
+            var namespaced = document.Descendants(DcNamespace + localName).Take(MetadataLimits.MaxListEntries).ToList();
             if (namespaced.Count > 0)
             {
                 return namespaced;
             }
 
-            return document.Descendants().Where(e => string.Equals(e.Name.LocalName, localName, StringComparison.OrdinalIgnoreCase));
+            return document.Descendants()
+                .Where(e => string.Equals(e.Name.LocalName, localName, StringComparison.OrdinalIgnoreCase))
+                .Take(MetadataLimits.MaxListEntries);
         }
 
         /// <summary>

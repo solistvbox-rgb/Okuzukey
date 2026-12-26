@@ -1,7 +1,6 @@
 using System;
-using System.IO;
+using System.Linq;
 using System.Threading;
-using System.Xml.Linq;
 using Emby.Okuzukey.Providers.Local;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Providers;
@@ -38,12 +37,6 @@ namespace Emby.Okuzukey.Helpers
     /// </remarks>
     internal static class SidecarMetadataReader
     {
-        /// <summary>Same file names/order <see cref="Providers.Local.OpfBookProvider"/> checks.</summary>
-        private static readonly string[] OpfFileNames = { "metadata.opf", "content.opf" };
-
-        /// <summary>Same generic file names <see cref="Providers.Local.NfoBookProvider"/> checks.</summary>
-        private static readonly string[] GenericNfoFileNames = { "book.nfo", "metadata.nfo" };
-
         /// <summary>
         /// Tries a sidecar OPF first (matching <see cref="Providers.Local.OpfBookProvider"/>'s own
         /// priority over <see cref="Providers.Local.NfoBookProvider"/>), then a sidecar NFO,
@@ -53,18 +46,12 @@ namespace Emby.Okuzukey.Helpers
         /// malformed file themselves if they are enabled.
         /// </summary>
         /// <returns><c>true</c> if a sidecar file was found and applied.</returns>
-        public static bool TryApplyFullSidecarMetadata(IFileSystem fileSystem, string itemPath, Book book, MetadataResult<Book> result, ILogger logger, CancellationToken cancellationToken)
+        public static bool TryApplyFullSidecarMetadata(IFileSystem fileSystem, IDirectoryService directoryService, string itemPath, Book book, MetadataResult<Book> result, ILogger logger, CancellationToken cancellationToken)
         {
             try
             {
-                var directoryPath = GetDirectoryPath(fileSystem, itemPath);
-                if (directoryPath == null)
-                {
-                    return false;
-                }
-
-                return TryApplyOpf(directoryPath, fileSystem, book, result, logger, cancellationToken)
-                       || TryApplyNfo(directoryPath, fileSystem, itemPath, book, result, logger, cancellationToken);
+                return TryApplyOpf(fileSystem, directoryService, itemPath, book, result, logger, cancellationToken)
+                       || TryApplyNfo(fileSystem, directoryService, itemPath, book, result, logger, cancellationToken);
             }
             catch (OperationCanceledException)
             {
@@ -79,35 +66,14 @@ namespace Emby.Okuzukey.Helpers
             }
         }
 
-        private static string GetDirectoryPath(IFileSystem fileSystem, string itemPath)
+        private static bool TryApplyOpf(IFileSystem fileSystem, IDirectoryService directoryService, string itemPath, Book book, MetadataResult<Book> result, ILogger logger, CancellationToken cancellationToken)
         {
-            if (string.IsNullOrEmpty(itemPath))
+            foreach (var opfFile in SidecarFiles.FindOpfFiles(fileSystem, directoryService, itemPath))
             {
-                return null;
-            }
-
-            var itemInfo = fileSystem.GetFileSystemInfo(itemPath);
-            var directoryInfo = itemInfo.IsDirectory
-                ? itemInfo
-                : fileSystem.GetDirectoryInfo(Path.GetDirectoryName(itemPath));
-
-            return directoryInfo != null && directoryInfo.Exists ? directoryInfo.FullName : null;
-        }
-
-        private static bool TryApplyOpf(string directoryPath, IFileSystem fileSystem, Book book, MetadataResult<Book> result, ILogger logger, CancellationToken cancellationToken)
-        {
-            foreach (var candidateName in OpfFileNames)
-            {
-                var candidateFile = fileSystem.GetFileInfo(Path.Combine(directoryPath, candidateName));
-                if (!candidateFile.Exists)
-                {
-                    continue;
-                }
-
                 try
                 {
-                    var document = SafeXml.LoadFile(candidateFile.FullName);
-                    OpfBookProvider.ParseOpfDocument(document, candidateFile.FullName, book, result, logger, cancellationToken);
+                    var document = SafeXml.LoadFile(opfFile);
+                    OpfBookProvider.ParseOpfDocument(document, opfFile, book, result, logger, cancellationToken);
                     return true;
                 }
                 catch (OperationCanceledException)
@@ -124,9 +90,9 @@ namespace Emby.Okuzukey.Helpers
             return false;
         }
 
-        private static bool TryApplyNfo(string directoryPath, IFileSystem fileSystem, string itemPath, Book book, MetadataResult<Book> result, ILogger logger, CancellationToken cancellationToken)
+        private static bool TryApplyNfo(IFileSystem fileSystem, IDirectoryService directoryService, string itemPath, Book book, MetadataResult<Book> result, ILogger logger, CancellationToken cancellationToken)
         {
-            var nfoFile = FindNfoFile(fileSystem, directoryPath, itemPath);
+            var nfoFile = SidecarFiles.FindNfoFiles(fileSystem, directoryService, itemPath).FirstOrDefault();
             if (nfoFile == null)
             {
                 return false;
@@ -147,31 +113,6 @@ namespace Emby.Okuzukey.Helpers
                 // is simply treated as "not found".
                 return false;
             }
-        }
-
-        private static string FindNfoFile(IFileSystem fileSystem, string directoryPath, string itemPath)
-        {
-            var itemInfo = fileSystem.GetFileSystemInfo(itemPath);
-            if (!itemInfo.IsDirectory)
-            {
-                var specificFile = fileSystem.GetFileInfo(
-                    Path.Combine(directoryPath, Path.GetFileNameWithoutExtension(itemPath) + ".nfo"));
-                if (specificFile.Exists)
-                {
-                    return specificFile.FullName;
-                }
-            }
-
-            foreach (var candidateName in GenericNfoFileNames)
-            {
-                var candidateFile = fileSystem.GetFileInfo(Path.Combine(directoryPath, candidateName));
-                if (candidateFile.Exists)
-                {
-                    return candidateFile.FullName;
-                }
-            }
-
-            return null;
         }
     }
 }

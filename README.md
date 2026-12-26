@@ -54,7 +54,18 @@ ComicInfo) is only Emby's default for new libraries; you can drag-reorder them p
 *Library → Metadata Readers*.
 
 Sidecar files (OPF, NFO, cover image) work for **any** book format (PDF, MOBI, AZW3, EPUB, CBZ,
-CBR, ...). Reading data *inside* the book file is limited to EPUB, CBZ and CBR.
+CBR, ...). A file named like the book (`Volume 1.opf`, `Volume 1.nfo`, `Volume 1.jpg`) always
+belongs to that book. The general names (`metadata.opf`, `book.nfo`, `cover.jpg`, `folder.jpg`,
+...) are only used if the folder contains no other book, so the volumes of a series folder do not
+all get the same data. Several formats of the same book (`Title.epub` + `Title.pdf`) are fine.
+Reading data *inside* the book file is limited to EPUB, CBZ and CBR.
+
+A normal library scan also picks up an OPF or NFO file that was added or edited later. One exception:
+on some Linux systems (e.g. a NAS), an older file copied into a folder with several books needs a
+manual refresh of the book.
+
+An EPUB always contains an OPF of its own. An NFO file next to it is therefore only used if you move
+*Okuzukey NFO* above *Okuzukey OPF* in the library settings.
 
 > **Note:** Emby has no author or series field for books. Authors and series are read but cannot
 > be displayed by Emby.
@@ -74,9 +85,9 @@ On the Okuzukey settings page:
 
 The **Test connection** button checks the URL and API key before you save.
 
-Books are matched by their Komga ID, then by file path, and only as a last resort by an exact
-title match. If Komga is unreachable or rejects the API key, logged-in administrators get a
-notification in Emby.
+Komga 1.19 and later are queried with their current API, older versions with the previous one. Books
+are matched by their Komga ID, then by file path, and only as a last resort by an exact title match.
+If Komga is unreachable or rejects the API key, logged-in administrators get a notification in Emby.
 
 ## Logging
 
@@ -87,7 +98,8 @@ large library).
 ## Security
 
 - Archives are never extracted to disk; only `ComicInfo.xml`, the OPF and the cover image are
-  read into memory, with size limits. Book pages (HTML, scripts) are never opened or executed.
+  read into memory, with size limits. Text length, list length and XML nesting are limited too.
+  Book pages (HTML, scripts) are never opened or executed.
 - XML is parsed without DTD processing and without resolving external entities.
 - Markup is stripped from all text fields (title, description, genres, tags, people).
 - Covers are only delivered if they really are JPEG, PNG, GIF, WebP or BMP images (no SVG).
@@ -102,9 +114,9 @@ Requires the [.NET SDK](https://dotnet.microsoft.com/download) 8.0 or newer.
 dotnet build -c Release
 ```
 
-The output is `bin/Release/netstandard2.0/Emby.Okuzukey.dll`. Only this DLL (and optionally the
-`.pdb`) is installed. The plugin bundles no third-party DLLs: `.cbr` support uses the
-SharpCompress library that Emby Server itself ships.
+The output is `bin/Release/netstandard2.0/Emby.Okuzukey.dll`. Only this DLL is
+installed. The plugin bundles no third-party DLLs: `.cbr` support uses the SharpCompress library
+that Emby Server itself ships (both the version in Emby 4.10 and the newer one in the 4.11 beta).
 
 ## Uninstalling
 

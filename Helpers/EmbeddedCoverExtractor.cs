@@ -5,7 +5,6 @@ using System.IO.Compression;
 using System.Linq;
 using System.Xml.Linq;
 using MediaBrowser.Model.Logging;
-using SharpCompress.Archives.Rar;
 
 namespace Emby.Okuzukey.Helpers
 {
@@ -62,20 +61,17 @@ namespace Emby.Okuzukey.Helpers
             {
                 var extension = Path.GetExtension(path);
                 EmbeddedCoverResult result = null;
-                if (string.Equals(extension, ".cbz", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(extension, ".cbz", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(extension, ".cbr", StringComparison.OrdinalIgnoreCase))
                 {
-                    result = ExtractFromCbz(path);
-                }
-                else if (string.Equals(extension, ".cbr", StringComparison.OrdinalIgnoreCase))
-                {
-                    result = ExtractFromCbr(path);
+                    result = ComicArchive.IsRar(path) ? ExtractFromRar(path, logger) : ExtractFromZip(path, logger);
                 }
                 else if (string.Equals(extension, ".epub", StringComparison.OrdinalIgnoreCase))
                 {
-                    result = ExtractFromEpub(path);
+                    result = ExtractFromEpub(path, logger);
                 }
 
-                return AcceptOnlyRasterImage(result, path, logger);
+                return result;
             }
             catch (InvalidDataException ex)
             {
@@ -93,84 +89,83 @@ namespace Emby.Okuzukey.Helpers
             }
         }
 
+        /// <summary>How many candidates are tried before giving up on a file.</summary>
+        private const int MaxCandidates = 5;
+
         /// <summary>
-        /// Delivers the extracted bytes only if they really are a JPEG/PNG/GIF/WebP/BMP image
-        /// (checked by <see cref="ImageSniffer"/>, which also sets the content type), so an EPUB
+        /// Returns the first of <paramref name="candidates"/> that really is a JPEG/PNG/GIF/WebP/BMP
+        /// image (checked by <see cref="ImageSniffer"/>, which also sets the content type), so an EPUB
         /// whose manifest declares an SVG/XHTML "cover" with a script cannot have it served by the
-        /// unauthenticated cover proxy.
+        /// unauthenticated cover proxy. An unusable candidate (wrong content, too large, damaged) does
+        /// not cost the book its cover: the next one is tried. If all fail with an error, the last
+        /// error is rethrown for the caller to log.
         /// </summary>
-        private static EmbeddedCoverResult AcceptOnlyRasterImage(EmbeddedCoverResult result, string path, ILogger logger)
+        private static EmbeddedCoverResult ReadFirstImage<T>(IEnumerable<T> candidates, Func<T, long> getSize, Func<T, Stream> open, string path, ILogger logger)
         {
-            if (result?.Bytes == null)
+            Exception lastError = null;
+            var tried = 0;
+
+            foreach (var candidate in candidates.Take(MaxCandidates))
             {
-                return null;
+                tried++;
+                try
+                {
+                    BoundedReader.ThrowIfTooLarge(getSize(candidate), BoundedReader.MaxImageBytes);
+                    using (var stream = open(candidate))
+                    {
+                        var bytes = BoundedReader.ReadAllBytes(stream, BoundedReader.MaxImageBytes);
+                        var contentType = ImageSniffer.DetectContentType(bytes);
+                        if (contentType != null)
+                        {
+                            return new EmbeddedCoverResult { Bytes = bytes, ContentType = contentType };
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                }
             }
 
-            var contentType = ImageSniffer.DetectContentType(result.Bytes);
-            if (contentType == null)
+            if (lastError != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(lastError).Throw();
+            }
+
+            if (tried > 0)
             {
                 logger?.Warn("[Okuzukey] The embedded cover of '{0}' is not a JPEG/PNG/GIF/WebP/BMP image; ignored.", path);
-                return null;
             }
 
-            result.ContentType = contentType;
-            return result;
+            return null;
         }
 
         /// <summary>
         /// First image entry, sorted by name (the same "lowest-sorting page is the cover"
-        /// convention comic readers/Komga itself use), excluding <c>ComicInfo.xml</c>.
+        /// convention comic readers/Komga itself use).
         /// </summary>
-        private static EmbeddedCoverResult ExtractFromCbz(string path)
+        private static EmbeddedCoverResult ExtractFromZip(string path, ILogger logger)
         {
             using (var archive = ZipFile.OpenRead(path))
             {
-                var entry = archive.Entries
-                    .Where(e => IsImageFile(e.FullName) && !IsComicInfoXml(e.FullName))
-                    .OrderBy(e => e.FullName, StringComparer.OrdinalIgnoreCase)
-                    .FirstOrDefault();
+                var entries = archive.Entries
+                    .Where(e => IsImageFile(e.FullName))
+                    .OrderBy(e => e.FullName, StringComparer.OrdinalIgnoreCase);
 
-                if (entry == null)
-                {
-                    return null;
-                }
-
-                BoundedReader.ThrowIfTooLarge(entry.Length, BoundedReader.MaxImageBytes);
-                using (var stream = entry.Open())
-                {
-                    return new EmbeddedCoverResult
-                    {
-                        Bytes = BoundedReader.ReadAllBytes(stream, BoundedReader.MaxImageBytes),
-                        ContentType = GetContentType(entry.FullName)
-                    };
-                }
+                return ReadFirstImage(entries, e => e.Length, e => e.Open(), path, logger);
             }
         }
 
-        /// <summary>Same "first image, sorted by name" convention as <see cref="ExtractFromCbz"/>.</summary>
-        private static EmbeddedCoverResult ExtractFromCbr(string path)
+        /// <summary>Same "first image, sorted by name" convention as <see cref="ExtractFromZip"/>.</summary>
+        private static EmbeddedCoverResult ExtractFromRar(string path, ILogger logger)
         {
-            using (var archive = RarArchive.Open(path))
+            using (var archive = ComicArchive.OpenRar(path))
             {
-                var entry = archive.Entries
-                    .Where(e => !e.IsDirectory && IsImageFile(e.Key) && !IsComicInfoXml(e.Key))
-                    .OrderBy(e => e.Key, StringComparer.OrdinalIgnoreCase)
-                    .FirstOrDefault();
+                var entries = archive.Entries
+                    .Where(e => !e.IsDirectory && IsImageFile(e.Key))
+                    .OrderBy(e => e.Key, StringComparer.OrdinalIgnoreCase);
 
-                if (entry == null)
-                {
-                    return null;
-                }
-
-                BoundedReader.ThrowIfTooLarge(entry.Size, BoundedReader.MaxImageBytes);
-                using (var stream = entry.OpenEntryStream())
-                {
-                    return new EmbeddedCoverResult
-                    {
-                        Bytes = BoundedReader.ReadAllBytes(stream, BoundedReader.MaxImageBytes),
-                        ContentType = GetContentType(entry.Key)
-                    };
-                }
+                return ReadFirstImage(entries, e => e.Size, e => e.OpenEntryStream(), path, logger);
             }
         }
 
@@ -180,7 +175,7 @@ namespace Emby.Okuzukey.Helpers
         /// declares the cover either as an EPUB3 <c>properties="cover-image"</c> item or (EPUB2)
         /// via a <c>&lt;meta name="cover" content="ID"/&gt;</c> pointing at a manifest item id.
         /// </summary>
-        private static EmbeddedCoverResult ExtractFromEpub(string path)
+        private static EmbeddedCoverResult ExtractFromEpub(string path, ILogger logger)
         {
             var opf = EpubHelper.LoadOpfDocument(path);
             if (opf == null)
@@ -188,37 +183,23 @@ namespace Emby.Okuzukey.Helpers
                 return null;
             }
 
-            var coverHref = FindCoverHref(opf.OpfDocument);
-            if (string.IsNullOrWhiteSpace(coverHref))
-            {
-                return null;
-            }
-
             // Manifest hrefs are relative to the OPF file's own directory, not the EPUB root,
             // and may be percent-encoded (e.g. spaces as %20) per the OPF spec.
-            var coverEntryPath = EpubHelper.CombineZipPath(EpubHelper.GetZipDirectory(opf.OpfPath), Uri.UnescapeDataString(coverHref));
+            var opfDirectory = EpubHelper.GetZipDirectory(opf.OpfPath);
+            var coverPaths = FindCoverHrefs(opf.OpfDocument)
+                .Where(href => !string.IsNullOrWhiteSpace(href))
+                .Select(href => EpubHelper.CombineZipPath(opfDirectory, Uri.UnescapeDataString(href)))
+                .Distinct(StringComparer.Ordinal);
 
             using (var archive = ZipFile.OpenRead(path))
             {
-                var coverEntry = archive.GetEntry(coverEntryPath);
-                if (coverEntry == null)
-                {
-                    return null;
-                }
-
-                BoundedReader.ThrowIfTooLarge(coverEntry.Length, BoundedReader.MaxImageBytes);
-                using (var stream = coverEntry.Open())
-                {
-                    return new EmbeddedCoverResult
-                    {
-                        Bytes = BoundedReader.ReadAllBytes(stream, BoundedReader.MaxImageBytes),
-                        ContentType = GetContentType(coverEntryPath)
-                    };
-                }
+                var entries = coverPaths.Select(archive.GetEntry).Where(e => e != null);
+                return ReadFirstImage(entries, e => e.Length, e => e.Open(), path, logger);
             }
         }
 
-        private static string FindCoverHref(XDocument opfDoc)
+        /// <summary>All possible cover hrefs from the manifest, most reliable first.</summary>
+        private static IEnumerable<string> FindCoverHrefs(XDocument opfDoc)
         {
             var manifestItems = opfDoc.Descendants()
                 .Where(e => string.Equals(e.Name.LocalName, "item", StringComparison.OrdinalIgnoreCase))
@@ -226,30 +207,27 @@ namespace Emby.Okuzukey.Helpers
 
             // EPUB3: <item properties="cover-image" href="..."/> (properties is a space-separated
             // list, so "cover-image" could appear alongside other property tokens).
-            var epub3Cover = manifestItems.FirstOrDefault(e =>
+            var epub3Covers = manifestItems.Where(e =>
                 (e.Attribute("properties")?.Value ?? string.Empty)
                     .Split(' ')
                     .Contains("cover-image", StringComparer.OrdinalIgnoreCase));
-            if (epub3Cover != null)
-            {
-                return epub3Cover.Attribute("href")?.Value;
-            }
 
-            // EPUB2 fallback: <meta name="cover" content="ID"/> in <metadata>, ID resolved
-            // against the manifest item with a matching id.
+            // EPUB2: <meta name="cover" content="ID"/> in <metadata>, ID resolved against the
+            // manifest item with a matching id.
             var coverId = opfDoc.Descendants()
                 .FirstOrDefault(e =>
                     string.Equals(e.Name.LocalName, "meta", StringComparison.OrdinalIgnoreCase)
                     && string.Equals(e.Attribute("name")?.Value, "cover", StringComparison.OrdinalIgnoreCase))
                 ?.Attribute("content")?.Value;
 
-            var metaCoverHref = string.IsNullOrWhiteSpace(coverId)
-                ? null
-                : manifestItems
-                    .FirstOrDefault(e => string.Equals(e.Attribute("id")?.Value, coverId, StringComparison.OrdinalIgnoreCase))
-                    ?.Attribute("href")?.Value;
+            var epub2Covers = string.IsNullOrWhiteSpace(coverId)
+                ? Enumerable.Empty<XElement>()
+                : manifestItems.Where(e => string.Equals(e.Attribute("id")?.Value, coverId, StringComparison.OrdinalIgnoreCase));
 
-            return metaCoverHref ?? FindCoverByNamingConvention(manifestItems);
+            return epub3Covers
+                .Concat(epub2Covers)
+                .Concat(FindCoversByNamingConvention(manifestItems))
+                .Select(e => e.Attribute("href")?.Value);
         }
 
         /// <summary>
@@ -261,13 +239,12 @@ namespace Emby.Okuzukey.Helpers
         /// and no cover metadata anywhere in the OPF (not even an empty <c>&lt;guide&gt;</c>
         /// reference).
         /// </summary>
-        private static string FindCoverByNamingConvention(List<XElement> manifestItems)
+        private static IEnumerable<XElement> FindCoversByNamingConvention(List<XElement> manifestItems)
         {
             return manifestItems
-                .FirstOrDefault(e =>
+                .Where(e =>
                     (e.Attribute("media-type")?.Value ?? string.Empty).StartsWith("image/", StringComparison.OrdinalIgnoreCase)
-                    && (ContainsCover(e.Attribute("id")?.Value) || ContainsCover(e.Attribute("href")?.Value)))
-                ?.Attribute("href")?.Value;
+                    && (ContainsCover(e.Attribute("id")?.Value) || ContainsCover(e.Attribute("href")?.Value)));
         }
 
         private static bool ContainsCover(string value)
@@ -277,34 +254,9 @@ namespace Emby.Okuzukey.Helpers
 
         private static bool IsImageFile(string entryPath)
         {
-            return ImageExtensions.Contains(Path.GetExtension(entryPath));
-        }
-
-        private static bool IsComicInfoXml(string entryPath)
-        {
-            var separatorIndex = entryPath.LastIndexOfAny(new[] { '/', '\\' });
-            var fileName = separatorIndex >= 0 ? entryPath.Substring(separatorIndex + 1) : entryPath;
-            return string.Equals(fileName, "ComicInfo.xml", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static string GetContentType(string fileName)
-        {
-            switch (Path.GetExtension(fileName).ToLowerInvariant())
-            {
-                case ".jpg":
-                case ".jpeg":
-                    return "image/jpeg";
-                case ".png":
-                    return "image/png";
-                case ".gif":
-                    return "image/gif";
-                case ".webp":
-                    return "image/webp";
-                case ".bmp":
-                    return "image/bmp";
-                default:
-                    return "application/octet-stream";
-            }
+            return !string.IsNullOrEmpty(entryPath)
+                   && ImageExtensions.Contains(Path.GetExtension(entryPath))
+                   && !ComicArchive.IsMacOsSideFile(entryPath);
         }
     }
 }

@@ -1,0 +1,17 @@
+<meta charset="utf-8">
+<!-- Emby 4.10 only recognizes plugin pages with is="emby-scroller" + data-controller="__plugin/<name>";
+     the old data-role="page" pattern with an inline script crashes the dashboard router.
+     Only a frame that should not change any more, see loader.js. -->
+<div is="emby-scroller"
+     class="view flex flex-direction-column scrollFrameY flex-grow"
+     data-horizontal="false"
+     data-forcescrollbar="true"
+     data-centerfocus="true"
+     data-bindheader="true"
+     data-controller="__plugin/okuzukeyloader"
+     data-title="Okuzukey">
+
+    <div class="scrollSlider flex-grow flex-direction-column padded-left padded-left-page padded-right padded-top-page padded-bottom-page">
+        <div class="okuzukeyMount"></div>
+    </div>
+</div>

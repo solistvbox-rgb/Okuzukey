@@ -1,5 +1,4 @@
 using System.IO;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -38,13 +37,10 @@ namespace Emby.Okuzukey.Helpers
             }
         }
 
-        public static string ReadAllText(Stream stream, long maxBytes)
+        /// <summary>Reads an XML document as text, honoring its byte order mark/declared encoding.</summary>
+        public static string ReadAllXmlText(Stream stream, long maxBytes)
         {
-            var bytes = ReadAllBytes(stream, maxBytes);
-            using (var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, true))
-            {
-                return reader.ReadToEnd();
-            }
+            return TextDecoder.DecodeXml(ReadAllBytes(stream, maxBytes));
         }
 
         public static async Task<MemoryStream> ReadToMemoryAsync(Stream stream, long maxBytes, CancellationToken cancellationToken)

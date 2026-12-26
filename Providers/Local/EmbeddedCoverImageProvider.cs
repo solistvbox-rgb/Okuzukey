@@ -22,9 +22,9 @@ namespace Emby.Okuzukey.Providers.Local
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Implemented as an <see cref="IRemoteImageProvider"/>, not <c>ILocalImageFileProvider"</c>
+    /// Implemented as an <see cref="IRemoteImageProvider"/>, not <c>ILocalImageFileProvider</c>
     /// (the interface <see cref="LocalImageBookProvider"/> uses): an embedded image is not a
-    /// standalone file on disk, so there is no <c>FileSystemMetadata"</c> to hand Emby the way a
+    /// standalone file on disk, so there is no <c>FileSystemMetadata</c> to hand Emby the way a
     /// sidecar <c>cover.jpg</c> has. <see cref="IRemoteImageProvider"/>'s URL-based contract fits
     /// instead - but, as with the very similar Komga cover proxy, Emby fetches a
     /// <see cref="RemoteImageInfo.Url"/> itself, unauthenticated, during a normal scan, rather

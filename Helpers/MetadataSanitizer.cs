@@ -65,6 +65,7 @@ namespace Emby.Okuzukey.Helpers
                 .Select(OverviewCleaner.ToPlainTextLine)
                 .Where(v => !string.IsNullOrWhiteSpace(v))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(MetadataLimits.MaxListEntries)
                 .ToArray();
         }
     }

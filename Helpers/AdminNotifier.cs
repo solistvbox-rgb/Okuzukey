@@ -41,7 +41,7 @@ namespace Emby.Okuzukey.Helpers
 
             Send(
                 "Okuzukey - Komga is not enabled",
-                "Komga is selected as a metadata/image provider in a library, but the Komga provider is disabled (or the URL/API key is missing) in the Okuzukey plugin settings. "
+                "Komga is selected as a metadata/image provider in a library, but the Komga provider is disabled (or the URL/API key is missing or invalid; the URL must start with http:// or https://) in the Okuzukey plugin settings. "
                 + "Komga metadata/covers are skipped. Please enable it and enter URL and API key in the plugin settings, or untick Komga in the library settings.");
             return true;
         }

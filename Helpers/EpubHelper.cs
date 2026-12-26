@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -94,10 +95,36 @@ namespace Emby.Okuzukey.Helpers
             return lastSlash >= 0 ? zipEntryPath.Substring(0, lastSlash) : string.Empty;
         }
 
-        /// <summary>Combines a zip directory with a manifest-relative path into a full zip entry path.</summary>
+        /// <summary>
+        /// Combines a zip directory with a manifest-relative path into a full zip entry path and
+        /// resolves <c>.</c>/<c>..</c> segments (<c>OEBPS</c> + <c>../Images/cover.jpg</c> is the entry
+        /// <c>Images/cover.jpg</c>). The result is only ever used to look up a zip entry.
+        /// </summary>
         public static string CombineZipPath(string directory, string relativePath)
         {
-            return string.IsNullOrEmpty(directory) ? relativePath : directory + "/" + relativePath;
+            var combined = string.IsNullOrEmpty(directory) || relativePath.StartsWith("/", StringComparison.Ordinal)
+                ? relativePath
+                : directory + "/" + relativePath;
+
+            var segments = new List<string>();
+            foreach (var segment in combined.Split('/'))
+            {
+                if (segment.Length == 0 || segment == ".")
+                {
+                    continue;
+                }
+
+                if (segment != "..")
+                {
+                    segments.Add(segment);
+                }
+                else if (segments.Count > 0)
+                {
+                    segments.RemoveAt(segments.Count - 1);
+                }
+            }
+
+            return string.Join("/", segments);
         }
     }
 }

@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using System.Xml;
 using System.Xml.Linq;
 using Emby.Okuzukey.Helpers;
+using Emby.Okuzukey.Providers.Remote;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Configuration;
@@ -17,7 +18,6 @@ using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.IO;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Providers;
-using SharpCompress.Archives.Rar;
 
 namespace Emby.Okuzukey.Providers.Local
 {
@@ -30,9 +30,8 @@ namespace Emby.Okuzukey.Providers.Local
     /// <para>
     /// <c>.cbz</c> is read with the .NET BCL's <see cref="ZipArchive"/> (no extra dependency).
     /// <c>.cbr</c> needs a RAR reader, which .NET has none of built in; the plugin relies on
-    /// Emby Server's own bundled <c>SharpCompress</c> (<see cref="RarArchive"/>) rather than
-    /// shipping a copy of its own, compiled against the exact version Emby ships to avoid a
-    /// version-mismatch load failure.
+    /// Emby Server's own bundled <c>SharpCompress</c> (<see cref="ComicArchive.OpenRar"/>) rather than
+    /// shipping a copy of its own.
     /// </para>
     /// <para>
     /// Only files with extension <c>.cbz</c>/<c>.cbr</c> are considered; this provider does not
@@ -54,15 +53,8 @@ namespace Emby.Okuzukey.Providers.Local
     /// title, one is guessed from the file name as a last resort (see
     /// <see cref="TitleCleaner.GuessTitleFromFileName"/>).
     /// </para>
-    /// <para>
-    /// Highest order value (tried last) of the three local metadata readers - see
-    /// <see cref="Order"/> - since a comic archive's own embedded <c>ComicInfo.xml</c> is tried
-    /// only after a Calibre-style OPF sidecar and a generic NFO sidecar have both been checked
-    /// and found nothing. (This
-    /// provider's own sidecar check above only matters when one or both of those are disabled.)
-    /// </para>
     /// </remarks>
-    public class ComicInfoProvider : ILocalMetadataProvider<Book>, IHasOrder
+    public class ComicInfoProvider : ILocalMetadataProvider<Book>, IHasItemChangeMonitor, IHasOrder
     {
         /// <summary>
         /// Maps a <c>ComicInfo.xml</c> credit element name to the descriptive role stored in
@@ -110,6 +102,13 @@ namespace Emby.Okuzukey.Providers.Local
         /// </summary>
         public int Order => 2;
 
+        /// <summary>Lets a normal library scan pick up a sidecar file that was added or edited later.</summary>
+        public bool HasChanged(BaseItem item, LibraryOptions libraryOptions, IDirectoryService directoryService)
+        {
+            return IsComicArchive(item?.Path)
+                   && (SidecarFiles.HasNewerOpfFile(directoryService, item) || SidecarFiles.HasNewerNfoFile(directoryService, item));
+        }
+
         /// <inheritdoc />
         public Task<MetadataResult<Book>> GetMetadata(
             ItemInfo info,
@@ -124,11 +123,7 @@ namespace Emby.Okuzukey.Providers.Local
                 return Task.FromResult(result);
             }
 
-            var extension = Path.GetExtension(info.Path);
-            var isCbz = string.Equals(extension, ".cbz", StringComparison.OrdinalIgnoreCase);
-            var isCbr = string.Equals(extension, ".cbr", StringComparison.OrdinalIgnoreCase);
-
-            if (!isCbz && !isCbr)
+            if (!IsComicArchive(info.Path))
             {
                 return Task.FromResult(result);
             }
@@ -142,12 +137,12 @@ namespace Emby.Okuzukey.Providers.Local
             //    it overwrites any field it also has (ComicInfo.xml is the more specific, comic-
             //    native source), but a field only the sidecar provided (e.g. Overview, an ISBN)
             //    survives untouched.
-            var hasSidecarData = SidecarMetadataReader.TryApplyFullSidecarMetadata(_fileSystem, info.Path, book, result, _logger, cancellationToken);
+            var hasSidecarData = SidecarMetadataReader.TryApplyFullSidecarMetadata(_fileSystem, directoryService, info.Path, book, result, _logger, cancellationToken);
 
             var hasComicInfoData = false;
             try
             {
-                var xmlText = isCbz ? ReadComicInfoFromCbz(info.Path) : ReadComicInfoFromCbr(info.Path);
+                var xmlText = ComicArchive.IsRar(info.Path) ? ReadComicInfoFromRar(info.Path) : ReadComicInfoFromZip(info.Path);
                 if (string.IsNullOrWhiteSpace(xmlText))
                 {
                     _logger.Debug("[Okuzukey] No ComicInfo.xml found in '{0}'.", info.Path);
@@ -183,11 +178,16 @@ namespace Emby.Okuzukey.Providers.Local
                     info.Path);
             }
 
-            // 3. Last resort: guess the title from the file name if nothing above set one.
+            // 3. Last resort: guess the title from the file name if nothing above set one. If Komga
+            //    is used for this library, its title goes first (see PendingTitles).
             if (string.IsNullOrWhiteSpace(book.Name))
             {
                 var guessedTitle = TitleCleaner.GuessTitleFromFileName(Path.GetFileNameWithoutExtension(info.Path));
-                if (!string.IsNullOrWhiteSpace(guessedTitle))
+                if (!string.IsNullOrWhiteSpace(guessedTitle) && KomgaProvider.IsUsedFor(libraryOptions))
+                {
+                    PendingTitles.Add(info.Path, guessedTitle);
+                }
+                else if (!string.IsNullOrWhiteSpace(guessedTitle))
                 {
                     book.Name = guessedTitle;
                     _logger.Info("[Okuzukey] No ComicInfo.xml or sidecar OPF/NFO for '{0}'; guessed the title from the file name.", info.Path);
@@ -201,11 +201,18 @@ namespace Emby.Okuzukey.Providers.Local
             return Task.FromResult(result);
         }
 
+        private static bool IsComicArchive(string path)
+        {
+            var extension = Path.GetExtension(path);
+            return string.Equals(extension, ".cbz", StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(extension, ".cbr", StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>
         /// Reads <c>ComicInfo.xml</c> out of a <c>.cbz</c> (ZIP) archive, or <c>null</c> if the
         /// archive contains no such entry.
         /// </summary>
-        private static string ReadComicInfoFromCbz(string path)
+        private static string ReadComicInfoFromZip(string path)
         {
             using (var archive = ZipFile.OpenRead(path))
             {
@@ -220,7 +227,7 @@ namespace Emby.Okuzukey.Providers.Local
                 BoundedReader.ThrowIfTooLarge(entry.Length, BoundedReader.MaxXmlBytes);
                 using (var stream = entry.Open())
                 {
-                    return BoundedReader.ReadAllText(stream, BoundedReader.MaxXmlBytes);
+                    return BoundedReader.ReadAllXmlText(stream, BoundedReader.MaxXmlBytes);
                 }
             }
         }
@@ -229,9 +236,9 @@ namespace Emby.Okuzukey.Providers.Local
         /// Reads <c>ComicInfo.xml</c> out of a <c>.cbr</c> (RAR) archive via SharpCompress, or
         /// <c>null</c> if the archive contains no such entry.
         /// </summary>
-        private static string ReadComicInfoFromCbr(string path)
+        private static string ReadComicInfoFromRar(string path)
         {
-            using (var archive = RarArchive.Open(path))
+            using (var archive = ComicArchive.OpenRar(path))
             {
                 var entry = archive.Entries.FirstOrDefault(e =>
                     !e.IsDirectory
@@ -245,7 +252,7 @@ namespace Emby.Okuzukey.Providers.Local
                 BoundedReader.ThrowIfTooLarge(entry.Size, BoundedReader.MaxXmlBytes);
                 using (var stream = entry.OpenEntryStream())
                 {
-                    return BoundedReader.ReadAllText(stream, BoundedReader.MaxXmlBytes);
+                    return BoundedReader.ReadAllXmlText(stream, BoundedReader.MaxXmlBytes);
                 }
             }
         }
@@ -287,9 +294,7 @@ namespace Emby.Okuzukey.Providers.Local
                 book.Name = title;
             }
 
-            // Description. Series is intentionally not read into a field: like the other
-            // Okuzukey providers, it is only ever used for remote search text, never stored,
-            // since Book has no series-name field.
+            // Description. Series is not read: Book has no field for the series name.
             var summary = GetElementValue(root, "Summary");
             if (!string.IsNullOrWhiteSpace(summary))
             {
@@ -301,7 +306,7 @@ namespace Emby.Okuzukey.Providers.Local
             var yearText = GetElementValue(root, "Year");
             if (!string.IsNullOrWhiteSpace(yearText)
                 && int.TryParse(yearText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var year)
-                && year > 0)
+                && MetadataDate.IsPlausibleYear(year))
             {
                 book.ProductionYear = year;
 
@@ -405,7 +410,7 @@ namespace Emby.Okuzukey.Providers.Local
                 }
             }
 
-            foreach (var tag in tags.Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase))
+            foreach (var tag in tags.Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase).Take(MetadataLimits.MaxListEntries))
             {
                 if (!book.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase))
                 {
@@ -442,8 +447,7 @@ namespace Emby.Okuzukey.Providers.Local
 
             // GTIN (v2.1 barcode extension): only trusted as an ISBN if it structurally looks
             // like one (13 digits, standard ISBN-13 EAN prefix) - a plain UPC (common for
-            // single issues) must not be mistaken for an ISBN and misdirect a later
-            // identifier-first remote search.
+            // single issues) must not be mistaken for an ISBN.
             var gtin = GetElementValue(root, "GTIN");
             if (!string.IsNullOrWhiteSpace(gtin))
             {
@@ -466,7 +470,7 @@ namespace Emby.Okuzukey.Providers.Local
                 string.Equals(e.Name.LocalName, elementName, StringComparison.OrdinalIgnoreCase)
                 && !string.IsNullOrWhiteSpace(e.Value));
 
-            return element?.Value.Trim();
+            return MetadataLimits.Truncate(element?.Value.Trim(), MetadataLimits.MaxTextLength);
         }
 
         /// <summary>
@@ -482,7 +486,8 @@ namespace Emby.Okuzukey.Providers.Local
 
             return value.Split(',')
                 .Select(v => v.Trim())
-                .Where(v => v.Length > 0);
+                .Where(v => v.Length > 0)
+                .Take(MetadataLimits.MaxListEntries);
         }
     }
 }

@@ -12,8 +12,8 @@ namespace Emby.Okuzukey.Helpers
     /// <remarks>
     /// Both endpoints must stay <c>[Unauthenticated]</c>, because Emby's own internal image
     /// downloader attaches no credential. Without a signature, anyone able to reach the Emby port
-    /// could pass an arbitrary file path (including a UNC path, which makes a Windows host authenticate to a foreign SMB server) or
-    /// an arbitrary Komga book id. With an HMAC-SHA256 signature over the parameter, a URL can
+    /// could pass an arbitrary file path (including a UNC path, which makes a Windows host
+    /// authenticate to a foreign SMB server) or an arbitrary Komga book id. With an HMAC-SHA256 signature over the parameter, a URL can
     /// only come from <c>GetImages</c>/<c>GetSearchResults</c> inside this process. The key is
     /// random per server process and never persisted.
     /// <para>

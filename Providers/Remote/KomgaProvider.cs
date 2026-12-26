@@ -1,6 +1,6 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -34,23 +34,23 @@ namespace Emby.Okuzukey.Providers.Remote
     /// <para>
     /// <b>Matching strategy</b> (in <see cref="ResolveKomgaBookIdAsync"/>), most to least
     /// reliable: (1) an already known Komga book ID in <c>ProviderIds["Komga"]</c> from a
-    /// previous run; (2) a cheap, targeted <c>search=</c> query by file name, verified by an
-    /// exact match of Komga's <c>BookDto.url</c> (the file's path on the Komga host) against the
-    /// Emby item's own path (optionally translated via
+    /// previous run; (2) an exact match of Komga's <c>BookDto.url</c> (the file's path on the Komga
+    /// host) against the Emby item's own path, using the listing from (4) if it is already in
+    /// memory (optionally translated via
     /// <see cref="PluginConfiguration.KomgaLibraryPathOnEmby"/>/<see cref="PluginConfiguration.KomgaLibraryPathOnKomga"/>
-    /// when Emby and Komga see the same files under different mount points); (3) the same exact
-    /// path match against a full, paged book listing, cached in memory for
-    /// <see cref="BookListCacheTtl"/> so a large library scan does not re-fetch the entire Komga
-    /// library once per item; (4) only as a last resort, a free-text title search - accepted only
-    /// if a result's title matches the item's title exactly (ignoring case/whitespace), since
-    /// (unlike (2)/(3)) nothing here confirms it is actually the same file, and the resulting id
-    /// is stored as <c>ProviderIds["Komga"]</c> and reused by (1) on every later refresh.
+    /// when Emby and Komga see the same files under different mount points); (3) a cheap, targeted
+    /// search by file name, verified by the same path match; (4) the full, paged book listing, kept
+    /// in memory for <see cref="BookListCacheTtl"/> so a large library scan does not re-fetch the
+    /// entire Komga library once per item; (5) only as a last resort, a free-text title search -
+    /// accepted only if a result's title matches the item's title exactly (ignoring
+    /// case/whitespace), since nothing here confirms it is actually the same file, and the resulting
+    /// id is stored as <c>ProviderIds["Komga"]</c> and reused by (1) on every later refresh.
     /// </para>
     /// <para>
-    /// If the full listing for (3) could not be fetched completely (Komga unreachable, a page
+    /// If the full listing for (4) could not be fetched completely (Komga unreachable, a page
     /// failed), it is neither cached nor used, and the item is skipped instead of falling back
-    /// to (4): otherwise a short Komga outage turned into up to 10 minutes of low-confidence
-    /// title matches that were then persisted.
+    /// to (5): otherwise a short Komga outage would cause low-confidence title matches
+    /// that are then stored.
     /// </para>
     /// <para>
     /// Book-level metadata (title/summary/number/releaseDate/authors/tags/isbn) comes from
@@ -95,7 +95,7 @@ namespace Emby.Okuzukey.Providers.Remote
             new System.Text.RegularExpressions.Regex("^[A-Za-z0-9_-]{1,64}$", System.Text.RegularExpressions.RegexOptions.Compiled);
 
         /// <summary>
-        /// How long the full, paged book listing (used for tier-3 path matching, see the class
+        /// How long the full, paged book listing (used for path matching, see the class
         /// remarks) is cached in memory before being re-fetched. Bounds staleness (a book added
         /// to Komga after the cache was built will not be found via path matching until the
         /// cache expires) while still protecting a weak Komga host from a full-library re-fetch
@@ -127,6 +127,26 @@ namespace Emby.Okuzukey.Providers.Remote
         private static readonly SemaphoreSlim CacheRefreshGate = new SemaphoreSlim(1, 1);
         private static volatile BookListCache _bookListCache;
 
+        /// <summary>
+        /// How long a series is remembered. Short, so that a correction made in the Komga web UI
+        /// shows up in a manual refresh right afterwards.
+        /// </summary>
+        private static readonly TimeSpan SeriesCacheTtl = TimeSpan.FromSeconds(30);
+
+        private const int MaxCachedSeries = 200;
+
+        private static readonly ConcurrentDictionary<string, (KomgaSeriesDto Series, DateTime ExpiresAtUtc)> SeriesCache =
+            new ConcurrentDictionary<string, (KomgaSeriesDto Series, DateTime ExpiresAtUtc)>(StringComparer.Ordinal);
+
+        /// <summary>Set once Komga turned out to be older than 1.19, see <see cref="QueryBooksAsync"/>.</summary>
+        private static volatile bool _useOldBookQuery;
+
+        /// <summary>
+        /// Outdated Komga book id -> current one, for ids replaced since the server start. Emby may
+        /// keep the old id on the item, and the cover is requested with that id.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, string> ReplacedBookIds = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+
         /// <summary>How long a failed full-listing fetch is remembered before it is tried again.</summary>
         private static readonly TimeSpan BookListFailureBackoff = TimeSpan.FromSeconds(60);
 
@@ -152,13 +172,13 @@ namespace Emby.Okuzukey.Providers.Remote
         /// <summary>
         /// Emby only calls this provider when Komga is selected in a library, so reaching a
         /// disabled/unconfigured plugin here is a likely mistake: warn once and tell the
-        /// administrators with a dialog (see <see cref="AdminNotifier.KomgaNotEnabled"/>). Silent for the opposite case, which never reaches the provider.
+        /// administrators with a dialog (see <see cref="AdminNotifier.KomgaNotEnabled"/>).
         /// </summary>
         private void ReportKomgaNotEnabled()
         {
             if (AdminNotifier.KomgaNotEnabled())
             {
-                _logger.Warn("[Okuzukey] Komga is selected as a provider in a library, but the Komga provider is disabled or not fully configured (URL/API key) in the plugin settings; Komga data is skipped.");
+                _logger.Warn("[Okuzukey] Komga is selected as a provider in a library, but the Komga provider is disabled or not fully configured (URL/API key missing, or URL without http:// or https://) in the plugin settings; Komga data is skipped.");
             }
         }
 
@@ -172,8 +192,32 @@ namespace Emby.Okuzukey.Providers.Remote
         /// </summary>
         public int Order => 15;
 
+        /// <summary><c>true</c> if Komga is set up and selected as a metadata provider for books in this library.</summary>
+        internal static bool IsUsedFor(LibraryOptions libraryOptions)
+        {
+            var fetchers = libraryOptions?.GetTypeOptions("Book")?.MetadataFetchers;
+            return fetchers != null
+                   && fetchers.Contains("Komga", StringComparer.OrdinalIgnoreCase)
+                   && TryGetSettings(out _, out _, out _);
+        }
+
         /// <inheritdoc />
         public async Task<MetadataResult<Book>> GetMetadata(BookInfo info, CancellationToken cancellationToken)
+        {
+            var guessedTitle = PendingTitles.Take(info.Path);
+            var result = await GetKomgaMetadataAsync(info, guessedTitle, cancellationToken).ConfigureAwait(false);
+            if (!result.HasMetadata && guessedTitle != null)
+            {
+                result.Item = new Book { Name = guessedTitle };
+                MetadataSanitizer.Sanitize(result.Item, null);
+                result.HasMetadata = true;
+                _logger.Info("[Okuzukey] No ComicInfo.xml, sidecar OPF/NFO or Komga data for '{0}'; guessed the title from the file name.", info.Path);
+            }
+
+            return result;
+        }
+
+        private async Task<MetadataResult<Book>> GetKomgaMetadataAsync(BookInfo info, string guessedTitle, CancellationToken cancellationToken)
         {
             var result = new MetadataResult<Book> { HasMetadata = false, People = new List<PersonInfo>() };
 
@@ -187,14 +231,31 @@ namespace Emby.Okuzukey.Providers.Remote
 
             try
             {
-                var bookId = await ResolveKomgaBookIdAsync(info, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+                var bookId = await ResolveKomgaBookIdAsync(info, guessedTitle, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(bookId))
                 {
                     _logger.Debug("[Okuzukey] Komga: no matching book found for '{0}'.", info.Path);
                     return result;
                 }
 
-                var book = await GetBookByIdAsync(bookId, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+                var (book, notFound) = await GetBookByIdAsync(bookId, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+                if (notFound)
+                {
+                    // The id (stored on the item, or from the cached listing) no longer exists (e.g. the Komga library was removed and added
+                    // again). Only a path match may replace it, never a title guess.
+                    string newId;
+                    (newId, book) = await FindReplacementAsync(bookId, info, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+                    if (newId == null)
+                    {
+                        _logger.Debug("[Okuzukey] Komga: the book id {0} of '{1}' no longer exists and no other book has this path.", bookId, info.Path);
+                        return result;
+                    }
+
+                    _logger.Info("[Okuzukey] Komga: the book id {0} of '{1}' no longer exists; matched again by path (book id {2}).", bookId, info.Path, newId);
+                    ReplacedBookIds[bookId] = newId;
+                    bookId = newId;
+                }
+
                 if (book == null)
                 {
                     return result;
@@ -461,7 +522,8 @@ namespace Emby.Okuzukey.Providers.Remote
                 return null;
             }
 
-            var url = BuildBookThumbnailUrl(baseUrl, komgaId);
+            var currentId = ReplacedBookIds.TryGetValue(komgaId, out var replacement) ? replacement : komgaId;
+            var url = BuildBookThumbnailUrl(baseUrl, currentId);
             return await KomgaHttpClient.GetStreamAsync(url, apiKey, timeoutSeconds, logger, cancellationToken).ConfigureAwait(false);
         }
 
@@ -488,6 +550,11 @@ namespace Emby.Okuzukey.Providers.Remote
             }
 
             baseUrl = NormalizeBaseUrl(config.KomgaBaseUrl);
+            if (!IsValidBaseUrl(baseUrl))
+            {
+                return false;
+            }
+
             apiKey = config.KomgaApiKey.Trim();
             timeoutSeconds = config.KomgaTimeoutSeconds > 0 ? Math.Min(config.KomgaTimeoutSeconds, MaxTimeoutSeconds) : 30;
             return true;
@@ -510,10 +577,21 @@ namespace Emby.Okuzukey.Providers.Remote
         }
 
         /// <summary>
-        /// Resolves the Komga book ID for <paramref name="info"/> using the four-tier strategy
+        /// <c>true</c> for an absolute <c>http://</c>/<c>https://</c> URL. An address without the
+        /// scheme (<c>192.168.1.10:25600</c>) would make every single request fail with an exception.
+        /// </summary>
+        internal static bool IsValidBaseUrl(string url)
+        {
+            return Uri.TryCreate(url, UriKind.Absolute, out var uri)
+                   && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+                   && !string.IsNullOrEmpty(uri.Host);
+        }
+
+        /// <summary>
+        /// Resolves the Komga book ID for <paramref name="info"/> using the five-tier strategy
         /// described in the class remarks.
         /// </summary>
-        private async Task<string> ResolveKomgaBookIdAsync(BookInfo info, string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
+        private async Task<string> ResolveKomgaBookIdAsync(BookInfo info, string guessedTitle, string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
         {
             // 1. Identifier-first: an already known Komga book ID from a previous run.
             var knownId = info.GetProviderId("Komga");
@@ -522,15 +600,94 @@ namespace Emby.Okuzukey.Providers.Remote
                 return knownId;
             }
 
+            // 2. - 4. By file path.
+            var (pathMatch, searchComplete) = await ResolveByPathAsync(info, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+            if (pathMatch != null)
+            {
+                return pathMatch;
+            }
+
+            if (!searchComplete)
+            {
+                // Listing incomplete (Komga unreachable or a page failed): a missing path match
+                // proves nothing, so do not fall back to a title guess that would be persisted.
+                _logger.Debug("[Okuzukey] Komga: book listing unavailable, skipping '{0}' for now.", info.Path);
+                return null;
+            }
+
+            // 5. Last resort: free-text title search, lowest confidence (no path confirmation).
+            _logger.Debug("[Okuzukey] Komga: no path match for '{0}', falling back to free-text title search.", info.Path);
+            // Emby's own name can be the folder name, so the title from the file name goes first.
+            var query = BuildSearchQuery(info);
+            string titleMatch = null;
+            if (guessedTitle != null)
+            {
+                titleMatch = await SearchByTitleAsync(guessedTitle, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+            }
+
+            return titleMatch == null && !string.Equals(query, guessedTitle, StringComparison.OrdinalIgnoreCase)
+                ? await SearchByTitleAsync(query, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false)
+                : titleMatch;
+        }
+
+        /// <summary>
+        /// Finds the book that now has the item's path, for an id that no longer exists.
+        /// The cached listing may be older than the change in Komga and still contain dead ids; if
+        /// so, it is dropped and the search is repeated once with a new listing.
+        /// </summary>
+        /// <returns>The new id and its book (<c>null</c> if that request failed), or a <c>null</c>
+        /// id if no other book has this path.</returns>
+        private async Task<(string BookId, KomgaBookDto Book)> FindReplacementAsync(string oldId, BookInfo info, string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
+        {
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var listing = _bookListCache;
+                var (newId, _) = await ResolveByPathAsync(info, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+                if (!IsValidBookId(newId))
+                {
+                    return (null, null);
+                }
+
+                if (!string.Equals(newId, oldId, StringComparison.Ordinal))
+                {
+                    var (book, notFound) = await GetBookByIdAsync(newId, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+                    if (!notFound)
+                    {
+                        return (newId, book);
+                    }
+                }
+
+                // Only the outdated listing is dropped, not one that was loaded meanwhile.
+                Interlocked.CompareExchange(ref _bookListCache, null, listing);
+            }
+
+            return (null, null);
+        }
+
+        /// <summary>
+        /// Finds the Komga book with the same file path as the Emby item (tiers 2 to 4).
+        /// </summary>
+        /// <returns>The book id or <c>null</c>, and whether the search was complete, i.e. whether
+        /// <c>null</c> really means "not in Komga".</returns>
+        private async Task<(string BookId, bool SearchComplete)> ResolveByPathAsync(BookInfo info, string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
+        {
             var expectedKomgaPath = ToKomgaPath(info.Path);
             if (string.IsNullOrEmpty(expectedKomgaPath))
             {
-                return await SearchByTitleAsync(info, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+                return (null, true);
             }
 
             var normalizedExpected = NormalizePathForComparison(expectedKomgaPath);
 
-            // 2. Cheap, targeted pre-filter search by file name, verified by exact path match.
+            // 2. The listing, if a previous book already loaded it: no request at all.
+            var cached = _bookListCache;
+            if (cached != null && cached.IsValidFor(baseUrl) && cached.TryGetId(normalizedExpected, out var bookId))
+            {
+                _logger.Debug("[Okuzukey] Komga: matched '{0}' by path via the cached listing (book id {1}).", info.Path, bookId);
+                return (bookId, true);
+            }
+
+            // 3. Cheap, targeted search by file name, verified by exact path match.
             var fileNameGuess = SafeGetFileNameWithoutExtension(info.Path);
             if (!string.IsNullOrWhiteSpace(fileNameGuess))
             {
@@ -539,35 +696,28 @@ namespace Emby.Okuzukey.Providers.Remote
                 if (match != null)
                 {
                     _logger.Debug("[Okuzukey] Komga: matched '{0}' by path via targeted search (book id {1}).", info.Path, match.id);
-                    return match.id;
+                    return (match.id, true);
                 }
             }
 
-            // 3. Full, cached book listing, matched by exact path.
-            var allBooks = await GetOrFetchFullBookListAsync(baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
-            if (allBooks == null)
+            // 4. Full book listing, cached, matched by exact path.
+            var listing = await GetOrFetchFullBookListAsync(baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+            if (!listing.IsComplete)
             {
-                // Listing incomplete (Komga unreachable or a page failed): a missing path match
-                // proves nothing, so do not fall back to a title guess that would be persisted.
-                _logger.Debug("[Okuzukey] Komga: book listing unavailable, skipping '{0}' for now.", info.Path);
-                return null;
+                return (null, false);
             }
 
-            var pathMatch = allBooks.FirstOrDefault(b => NormalizePathForComparison(b.url) == normalizedExpected);
-            if (pathMatch != null)
+            if (listing.TryGetId(normalizedExpected, out bookId))
             {
-                _logger.Debug("[Okuzukey] Komga: matched '{0}' by path via full listing (book id {1}).", info.Path, pathMatch.id);
-                return pathMatch.id;
+                _logger.Debug("[Okuzukey] Komga: matched '{0}' by path via full listing (book id {1}).", info.Path, bookId);
+                return (bookId, true);
             }
 
-            // 4. Last resort: free-text title search, lowest confidence (no path confirmation).
-            _logger.Debug("[Okuzukey] Komga: no path match for '{0}', falling back to free-text title search.", info.Path);
-            return await SearchByTitleAsync(info, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+            return (null, true);
         }
 
-        private async Task<string> SearchByTitleAsync(BookInfo info, string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
+        private async Task<string> SearchByTitleAsync(string query, string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
         {
-            var query = BuildSearchQuery(info);
             if (string.IsNullOrWhiteSpace(query))
             {
                 return null;
@@ -622,8 +772,7 @@ namespace Emby.Okuzukey.Providers.Remote
 
         private async Task<List<KomgaBookDto>> SearchBooksAsync(string searchText, string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
         {
-            var url = $"{baseUrl}/api/v1/books?search={Uri.EscapeDataString(searchText)}&size={SearchPageSize}";
-            var json = await KomgaHttpClient.GetStringAsync(url, apiKey, timeoutSeconds, _logger, cancellationToken).ConfigureAwait(false);
+            var json = await QueryBooksAsync(searchText, "size=" + SearchPageSize, baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(json))
             {
                 return new List<KomgaBookDto>();
@@ -633,18 +782,64 @@ namespace Emby.Okuzukey.Providers.Remote
             return page?.content ?? new List<KomgaBookDto>();
         }
 
-        private async Task<KomgaBookDto> GetBookByIdAsync(string bookId, string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
+        /// <summary>
+        /// Queries the book list. Komga 1.19 replaced <c>GET /api/v1/books</c> with
+        /// <c>POST /api/v1/books/list</c>; the old one is only used for older versions, which answer
+        /// the new one with 404/405.
+        /// </summary>
+        private async Task<string> QueryBooksAsync(string searchText, string paging, string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
         {
-            var url = $"{baseUrl}/api/v1/books/{Uri.EscapeDataString(bookId)}";
-            var json = await KomgaHttpClient.GetStringAsync(url, apiKey, timeoutSeconds, _logger, cancellationToken).ConfigureAwait(false);
-            return string.IsNullOrWhiteSpace(json) ? null : _jsonSerializer.DeserializeFromString<KomgaBookDto>(json);
+            if (!_useOldBookQuery)
+            {
+                var status = 0;
+                var body = searchText == null ? "{}" : "{\"fullTextSearch\":" + _jsonSerializer.SerializeToString(searchText) + "}";
+                var json = await KomgaHttpClient.GetStringAsync($"{baseUrl}/api/v1/books/list?{paging}", apiKey, timeoutSeconds, _logger, cancellationToken, s => status = s, body).ConfigureAwait(false);
+                if (status != 404 && status != 405)
+                {
+                    return json;
+                }
+            }
+
+            var oldStatus = 0;
+            var search = searchText == null ? string.Empty : "&search=" + Uri.EscapeDataString(searchText);
+            var result = await KomgaHttpClient.GetStringAsync($"{baseUrl}/api/v1/books?{paging}{search}", apiKey, timeoutSeconds, _logger, cancellationToken, s => oldStatus = s).ConfigureAwait(false);
+            _useOldBookQuery = result != null || (_useOldBookQuery && oldStatus != 404 && oldStatus != 405);
+            return result;
         }
 
+        private async Task<(KomgaBookDto Book, bool NotFound)> GetBookByIdAsync(string bookId, string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
+        {
+            var url = $"{baseUrl}/api/v1/books/{Uri.EscapeDataString(bookId)}";
+            var notFound = false;
+            var json = await KomgaHttpClient.GetStringAsync(url, apiKey, timeoutSeconds, _logger, cancellationToken, status => notFound = status == 404).ConfigureAwait(false);
+            return (string.IsNullOrWhiteSpace(json) ? null : _jsonSerializer.DeserializeFromString<KomgaBookDto>(json), notFound);
+        }
+
+        /// <summary>
+        /// Loads a series. The volumes of a series are scanned one after the other, so the last ones
+        /// are remembered for <see cref="SeriesCacheTtl"/>; a failed request is not.
+        /// </summary>
         private async Task<KomgaSeriesDto> GetSeriesByIdAsync(string seriesId, string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
         {
             var url = $"{baseUrl}/api/v1/series/{Uri.EscapeDataString(seriesId)}";
+            if (SeriesCache.TryGetValue(url, out var cached) && DateTime.UtcNow < cached.ExpiresAtUtc)
+            {
+                return cached.Series;
+            }
+
             var json = await KomgaHttpClient.GetStringAsync(url, apiKey, timeoutSeconds, _logger, cancellationToken).ConfigureAwait(false);
-            return string.IsNullOrWhiteSpace(json) ? null : _jsonSerializer.DeserializeFromString<KomgaSeriesDto>(json);
+            var series = string.IsNullOrWhiteSpace(json) ? null : _jsonSerializer.DeserializeFromString<KomgaSeriesDto>(json);
+            if (series != null)
+            {
+                if (SeriesCache.Count >= MaxCachedSeries)
+                {
+                    SeriesCache.Clear();
+                }
+
+                SeriesCache[url] = (series, DateTime.UtcNow.Add(SeriesCacheTtl));
+            }
+
+            return series;
         }
 
         /// <summary>
@@ -654,18 +849,18 @@ namespace Emby.Okuzukey.Providers.Remote
         /// scan triggers at most one full re-fetch, not one per item.
         /// </summary>
         /// <returns>
-        /// The complete listing, or <c>null</c> if it could not be fetched completely. An
-        /// incomplete listing is never cached (it would make every book on a missing page look
+        /// The listing; <see cref="BookListCache.IsComplete"/> is <c>false</c> if it could not be
+        /// fetched completely. An incomplete listing is never cached (it would make every book on a missing page look
         /// "not in Komga" for the whole TTL); instead the failure itself is remembered for
         /// <see cref="BookListFailureBackoff"/>, so each item of a running scan does not re-fetch
         /// the pages that did work.
         /// </returns>
-        private async Task<List<KomgaBookDto>> GetOrFetchFullBookListAsync(string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
+        private async Task<BookListCache> GetOrFetchFullBookListAsync(string baseUrl, string apiKey, int timeoutSeconds, CancellationToken cancellationToken)
         {
             var cached = _bookListCache;
             if (cached != null && cached.IsValidFor(baseUrl))
             {
-                return cached.Books;
+                return cached;
             }
 
             await CacheRefreshGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -674,18 +869,17 @@ namespace Emby.Okuzukey.Providers.Remote
                 cached = _bookListCache;
                 if (cached != null && cached.IsValidFor(baseUrl))
                 {
-                    return cached.Books;
+                    return cached;
                 }
 
-                var allBooks = new List<KomgaBookDto>();
+                var idsByPath = new Dictionary<string, string>(StringComparer.Ordinal);
                 var complete = false;
 
                 for (var pageIndex = 0; pageIndex < MaxFullListPages; pageIndex++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
 
-                    var url = $"{baseUrl}/api/v1/books?size={FullListPageSize}&page={pageIndex}";
-                    var json = await KomgaHttpClient.GetStringAsync(url, apiKey, timeoutSeconds, _logger, cancellationToken).ConfigureAwait(false);
+                    var json = await QueryBooksAsync(null, $"size={FullListPageSize}&page={pageIndex}", baseUrl, apiKey, timeoutSeconds, cancellationToken).ConfigureAwait(false);
                     if (string.IsNullOrWhiteSpace(json))
                     {
                         // Request failed: the listing is incomplete.
@@ -705,7 +899,14 @@ namespace Emby.Okuzukey.Providers.Remote
                         break;
                     }
 
-                    allBooks.AddRange(page.content);
+                    foreach (var book in page.content)
+                    {
+                        var path = NormalizePathForComparison(book.url);
+                        if (path.Length > 0 && !idsByPath.ContainsKey(path))
+                        {
+                            idsByPath.Add(path, book.id);
+                        }
+                    }
 
                     if (page.last)
                     {
@@ -716,22 +917,24 @@ namespace Emby.Okuzukey.Providers.Remote
 
                 if (!complete)
                 {
-                    _bookListCache = new BookListCache(null, baseUrl, DateTime.UtcNow.Add(BookListFailureBackoff));
+                    var failure = new BookListCache(null, baseUrl, DateTime.UtcNow.Add(BookListFailureBackoff));
+                    _bookListCache = failure;
                     _logger.Warn(
                         "[Okuzukey] Komga: the book listing could not be fetched completely ({0} books received); path matching is paused for {1} seconds.",
-                        allBooks.Count,
+                        idsByPath.Count,
                         BookListFailureBackoff.TotalSeconds);
-                    return null;
+                    return failure;
                 }
 
-                _bookListCache = new BookListCache(allBooks, baseUrl, DateTime.UtcNow.Add(BookListCacheTtl));
+                var listing = new BookListCache(idsByPath, baseUrl, DateTime.UtcNow.Add(BookListCacheTtl));
+                _bookListCache = listing;
 
                 _logger.Debug(
                     "[Okuzukey] Komga: cached {0} books for path-based matching (TTL {1} minutes).",
-                    allBooks.Count,
+                    idsByPath.Count,
                     BookListCacheTtl.TotalMinutes);
 
-                return allBooks;
+                return listing;
             }
             finally
             {
@@ -740,34 +943,46 @@ namespace Emby.Okuzukey.Providers.Remote
         }
 
         /// <summary>
-        /// Drops the cached book listing. Called when the plugin settings are saved, since a new
+        /// Drops the cached Komga data. Called when the plugin settings are saved, since a new
         /// URL, API key (possibly of a Komga user with access to other libraries) or path mapping
         /// makes it stale.
         /// </summary>
         internal static void ClearBookListCache()
         {
             _bookListCache = null;
+            _useOldBookQuery = false;
+            SeriesCache.Clear();
+            ReplacedBookIds.Clear();
         }
 
         /// <summary>
         /// One immutable snapshot of the listing cache, replaced as a whole, so concurrent readers
         /// never see the list of one fetch combined with the URL/expiry of another.
-        /// <see cref="Books"/> is <c>null</c> for a remembered failure.
+        /// Only the paths and ids are kept, not the metadata.
         /// </summary>
         private sealed class BookListCache
         {
-            public BookListCache(List<KomgaBookDto> books, string baseUrl, DateTime expiresAtUtc)
+            private readonly Dictionary<string, string> _idsByPath;
+
+            public BookListCache(Dictionary<string, string> idsByPath, string baseUrl, DateTime expiresAtUtc)
             {
-                Books = books;
+                _idsByPath = idsByPath;
                 BaseUrl = baseUrl;
                 ExpiresAtUtc = expiresAtUtc;
             }
 
-            public List<KomgaBookDto> Books { get; }
+            /// <summary><c>false</c> for a remembered failure.</summary>
+            public bool IsComplete => _idsByPath != null;
 
             public string BaseUrl { get; }
 
             public DateTime ExpiresAtUtc { get; }
+
+            public bool TryGetId(string normalizedPath, out string bookId)
+            {
+                bookId = null;
+                return _idsByPath != null && _idsByPath.TryGetValue(normalizedPath, out bookId);
+            }
 
             public bool IsValidFor(string baseUrl)
             {
@@ -799,14 +1014,17 @@ namespace Emby.Okuzukey.Providers.Remote
                 return embyPath;
             }
 
-            var trimmedEmbyPrefix = embyPrefix.Trim();
-            if (!embyPath.StartsWith(trimmedEmbyPrefix, StringComparison.OrdinalIgnoreCase))
+            // Slash and backslash are equivalent (Z:/Books, Z:\Books), and the prefix must end at a
+            // folder boundary (Z:\Books is not a prefix of Z:\Books2).
+            var path = embyPath.Replace('\\', '/');
+            var prefix = embyPrefix.Trim().Replace('\\', '/').TrimEnd('/');
+            if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                || (path.Length > prefix.Length && path[prefix.Length] != '/'))
             {
                 return embyPath;
             }
 
-            var remainder = embyPath.Substring(trimmedEmbyPrefix.Length).TrimStart('/', '\\').Replace('\\', '/');
-            return komgaPrefix.Trim().TrimEnd('/', '\\') + "/" + remainder;
+            return komgaPrefix.Trim().TrimEnd('/', '\\') + "/" + path.Substring(prefix.Length).TrimStart('/');
         }
 
         /// <summary>
@@ -888,15 +1106,10 @@ namespace Emby.Okuzukey.Providers.Remote
             }
 
             var releaseDateText = book.metadata?.releaseDate;
-            if (!string.IsNullOrWhiteSpace(releaseDateText)
-                && DateTime.TryParse(
-                    releaseDateText,
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                    out var releaseDate))
+            if (MetadataDate.TryParse(releaseDateText, out var releaseDate) && releaseDate.HasValue)
             {
-                bookItem.PremiereDate = releaseDate;
-                bookItem.ProductionYear = releaseDate.Year;
+                bookItem.PremiereDate = releaseDate.Value;
+                bookItem.ProductionYear = releaseDate.Value.Year;
             }
 
             // Genres only exist on the series (Komga's BookMetadataDto has no genre field).
@@ -923,7 +1136,7 @@ namespace Emby.Okuzukey.Providers.Remote
                 tags.AddRange(series.metadata.tags);
             }
 
-            foreach (var tag in tags.Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase))
+            foreach (var tag in tags.Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase).Take(MetadataLimits.MaxListEntries))
             {
                 if (!bookItem.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase))
                 {
@@ -1007,15 +1220,10 @@ namespace Emby.Okuzukey.Providers.Remote
             };
 
             var releaseDateText = book.metadata?.releaseDate;
-            if (!string.IsNullOrWhiteSpace(releaseDateText)
-                && DateTime.TryParse(
-                    releaseDateText,
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                    out var releaseDate))
+            if (MetadataDate.TryParse(releaseDateText, out var releaseDate) && releaseDate.HasValue)
             {
-                searchResult.PremiereDate = releaseDate;
-                searchResult.ProductionYear = releaseDate.Year;
+                searchResult.PremiereDate = releaseDate.Value;
+                searchResult.ProductionYear = releaseDate.Value.Year;
             }
 
             searchResult.SetProviderId("Komga", book.id);

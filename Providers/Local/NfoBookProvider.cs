@@ -31,17 +31,14 @@ namespace Emby.Okuzukey.Providers.Local
     /// <c>The Lord of the Rings.epub</c>. Preferred because it unambiguously belongs to a single file
     /// (important when several books share the same directory).</description></item>
     /// <item><description><c>book.nfo</c> - default file name for a book in its own
-    /// directory.</description></item>
-    /// <item><description><c>metadata.nfo</c> - alternative, generic file name.</description></item>
+    /// directory; only used if the folder contains no other book.</description></item>
+    /// <item><description><c>metadata.nfo</c> - alternative, generic file name; same condition.</description></item>
     /// </list>
     /// </para>
     /// <para>
-    /// As a local provider, this class always takes precedence over all online providers;
-    /// this is ensured by a low <see cref="Order"/> value.
     /// A missing or malformed NFO never aborts the library scan: all read and parse errors are
     /// caught and logged, and the method returns a result without metadata
-    /// (<c>HasMetadata = false</c>) instead, so that downstream (remote) providers
-    /// can take over.
+    /// (<c>HasMetadata = false</c>), so that the next provider can take over.
     /// </para>
     /// <para>
     /// One specific, very common malformation is auto-corrected instead of just being skipped:
@@ -52,11 +49,8 @@ namespace Emby.Okuzukey.Providers.Local
     /// those is unsafe and could silently produce wrong data instead of just skipping the file.
     /// </para>
     /// </remarks>
-    public class NfoBookProvider : ILocalMetadataProvider<Book>, IHasOrder
+    public class NfoBookProvider : ILocalMetadataProvider<Book>, IHasItemChangeMonitor, IHasOrder
     {
-        /// <summary>Generic NFO file names, checked after the file-name-specific variant.</summary>
-        private static readonly string[] GenericNfoFileNames = { "book.nfo", "metadata.nfo" };
-
         /// <summary>Possible element names for the book title.</summary>
         private static readonly string[] TitleTags = { "title", "localtitle", "originaltitle", "name" };
 
@@ -86,9 +80,6 @@ namespace Emby.Okuzukey.Providers.Local
 
         /// <summary>Possible element names for the community rating.</summary>
         private static readonly string[] RatingTags = { "rating", "communityrating" };
-
-        /// <summary>Possible element names for the series name.</summary>
-        private static readonly string[] SeriesTags = { "series", "seriesname" };
 
         /// <summary>Possible element names for the position within a series.</summary>
         private static readonly string[] VolumeTags = { "volume", "indexnumber", "issue", "number" };
@@ -120,6 +111,12 @@ namespace Emby.Okuzukey.Providers.Local
         /// </summary>
         public int Order => 1;
 
+        /// <summary>Lets a normal library scan pick up a sidecar file that was added or edited later.</summary>
+        public bool HasChanged(BaseItem item, LibraryOptions libraryOptions, IDirectoryService directoryService)
+        {
+            return SidecarFiles.HasNewerNfoFile(directoryService, item);
+        }
+
         /// <inheritdoc />
         public Task<MetadataResult<Book>> GetMetadata(
             ItemInfo info,
@@ -129,10 +126,10 @@ namespace Emby.Okuzukey.Providers.Local
         {
             var result = new MetadataResult<Book> { HasMetadata = false, People = new List<PersonInfo>() };
 
-            FileSystemMetadata nfoFile;
+            string nfoFile;
             try
             {
-                nfoFile = FindNfoFile(info.Path);
+                nfoFile = SidecarFiles.FindNfoFiles(_fileSystem, directoryService, info.Path).FirstOrDefault();
             }
             catch (Exception ex)
             {
@@ -140,7 +137,7 @@ namespace Emby.Okuzukey.Providers.Local
                 return Task.FromResult(result);
             }
 
-            if (nfoFile == null || !nfoFile.Exists)
+            if (nfoFile == null)
             {
                 _logger.Debug("[Okuzukey] No NFO file found for '{0}'.", info.Path);
                 return Task.FromResult(result);
@@ -151,12 +148,12 @@ namespace Emby.Okuzukey.Providers.Local
             try
             {
                 var book = new Book();
-                ParseNfoFile(nfoFile.FullName, book, result, _logger, cancellationToken);
+                ParseNfoFile(nfoFile, book, result, _logger, cancellationToken);
                 MetadataSanitizer.Sanitize(book, result.People);
                 result.Item = book;
                 result.HasMetadata = true;
 
-                _logger.Info("[Okuzukey] Metadata successfully read from '{0}'.", nfoFile.FullName);
+                _logger.Info("[Okuzukey] Metadata successfully read from '{0}'.", nfoFile);
             }
             catch (OperationCanceledException)
             {
@@ -165,21 +162,21 @@ namespace Emby.Okuzukey.Providers.Local
             catch (XmlException ex)
             {
                 _logger.ErrorException(
-                    "[Okuzukey] Invalid XML in NFO file '{0}'. File is skipped, online providers can step in.",
+                    "[Okuzukey] Invalid XML in NFO file '{0}'. File is skipped, other providers can step in.",
                     ex,
-                    nfoFile.FullName);
+                    nfoFile);
                 result.HasMetadata = false;
                 result.Item = null;
             }
             catch (IOException ex)
             {
-                _logger.ErrorException("[Okuzukey] I/O error while reading NFO file '{0}'.", ex, nfoFile.FullName);
+                _logger.ErrorException("[Okuzukey] I/O error while reading NFO file '{0}'.", ex, nfoFile);
                 result.HasMetadata = false;
                 result.Item = null;
             }
             catch (UnauthorizedAccessException ex)
             {
-                _logger.ErrorException("[Okuzukey] No permission to read NFO file '{0}'.", ex, nfoFile.FullName);
+                _logger.ErrorException("[Okuzukey] No permission to read NFO file '{0}'.", ex, nfoFile);
                 result.HasMetadata = false;
                 result.Item = null;
             }
@@ -187,66 +184,12 @@ namespace Emby.Okuzukey.Providers.Local
             {
                 // Deliberately caught broadly: a single faulty NFO must under
                 // no circumstances abort the library scan.
-                _logger.ErrorException("[Okuzukey] Unexpected error while processing NFO file '{0}'.", ex, nfoFile.FullName);
+                _logger.ErrorException("[Okuzukey] Unexpected error while processing NFO file '{0}'.", ex, nfoFile);
                 result.HasMetadata = false;
                 result.Item = null;
             }
 
             return Task.FromResult(result);
-        }
-
-        /// <summary>
-        /// Finds the NFO file belonging to the item according to the priority described in
-        /// the class documentation.
-        /// </summary>
-        /// <param name="itemPath">Path of the book file or book directory, as passed by
-        /// Emby via <see cref="ItemInfo.Path"/>.</param>
-        /// <returns>The NFO file found, or <c>null</c> if none of the candidates
-        /// exists or the parent directory path could not be determined.</returns>
-        private FileSystemMetadata FindNfoFile(string itemPath)
-        {
-            if (string.IsNullOrEmpty(itemPath))
-            {
-                return null;
-            }
-
-            var itemInfo = _fileSystem.GetFileSystemInfo(itemPath);
-
-            var directoryInfo = itemInfo.IsDirectory
-                ? itemInfo
-                : _fileSystem.GetDirectoryInfo(Path.GetDirectoryName(itemPath));
-
-            if (directoryInfo == null || !directoryInfo.Exists)
-            {
-                return null;
-            }
-
-            var directoryPath = directoryInfo.FullName;
-
-            // 1. [filename].nfo - only relevant if the item itself is a file
-            //    (for directory items there is no meaningful "file name").
-            if (!itemInfo.IsDirectory)
-            {
-                var specificFile = _fileSystem.GetFileInfo(
-                    Path.Combine(directoryPath, Path.GetFileNameWithoutExtension(itemPath) + ".nfo"));
-
-                if (specificFile.Exists)
-                {
-                    return specificFile;
-                }
-            }
-
-            // 2. book.nfo, then metadata.nfo.
-            foreach (var candidateName in GenericNfoFileNames)
-            {
-                var candidateFile = _fileSystem.GetFileInfo(Path.Combine(directoryPath, candidateName));
-                if (candidateFile.Exists)
-                {
-                    return candidateFile;
-                }
-            }
-
-            return null;
         }
 
         /// <summary>
@@ -300,14 +243,13 @@ namespace Emby.Okuzukey.Providers.Local
             var premiereDateText = GetFirstElementValue(root, PremiereDateTags);
             if (!string.IsNullOrWhiteSpace(premiereDateText))
             {
-                if (DateTime.TryParse(
-                        premiereDateText,
-                        CultureInfo.InvariantCulture,
-                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                        out var premiereDate))
+                if (MetadataDate.TryParse(premiereDateText, out var premiereDate))
                 {
-                    book.PremiereDate = premiereDate;
-                    book.ProductionYear = premiereDate.Year;
+                    if (premiereDate.HasValue)
+                    {
+                        book.PremiereDate = premiereDate.Value;
+                        book.ProductionYear = premiereDate.Value.Year;
+                    }
                 }
                 else
                 {
@@ -319,7 +261,7 @@ namespace Emby.Okuzukey.Providers.Local
             var yearText = GetFirstElementValue(root, YearTags);
             if (!string.IsNullOrWhiteSpace(yearText)
                 && int.TryParse(yearText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var year)
-                && year > 0)
+                && MetadataDate.IsPlausibleYear(year))
             {
                 book.ProductionYear = year;
             }
@@ -368,7 +310,8 @@ namespace Emby.Okuzukey.Providers.Local
 
             // Generic provider IDs in Kodi/XBMC style: <uniqueid type="...">value</uniqueid>
             foreach (var uniqueIdElement in root.Elements()
-                         .Where(e => string.Equals(e.Name.LocalName, "uniqueid", StringComparison.OrdinalIgnoreCase)))
+                         .Where(e => string.Equals(e.Name.LocalName, "uniqueid", StringComparison.OrdinalIgnoreCase))
+                         .Take(MetadataLimits.MaxListEntries))
             {
                 var typeAttribute = uniqueIdElement.Attribute("type");
                 var value = uniqueIdElement.Value;
@@ -397,7 +340,7 @@ namespace Emby.Okuzukey.Providers.Local
                 book.CommunityRating = communityRating;
             }
 
-            // Series and position within the series
+            // Position within the series (Book has no field for the series name)
 
             var volumeText = GetFirstElementValue(root, VolumeTags);
             if (!string.IsNullOrWhiteSpace(volumeText)
@@ -433,7 +376,7 @@ namespace Emby.Okuzukey.Providers.Local
 
                 if (element != null)
                 {
-                    return element.Value.Trim();
+                    return MetadataLimits.Truncate(element.Value.Trim(), MetadataLimits.MaxTextLength);
                 }
             }
 
@@ -451,7 +394,8 @@ namespace Emby.Okuzukey.Providers.Local
                 .Where(e => elementNames.Any(n => string.Equals(e.Name.LocalName, n, StringComparison.OrdinalIgnoreCase))
                             && !string.IsNullOrWhiteSpace(e.Value))
                 .Select(e => e.Value.Trim())
-                .Distinct(StringComparer.OrdinalIgnoreCase);
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(MetadataLimits.MaxListEntries);
         }
     }
 }

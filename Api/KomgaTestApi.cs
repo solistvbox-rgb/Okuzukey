@@ -54,7 +54,7 @@ namespace Emby.Okuzukey.Api
                 return Fail("Please enter the Komga server URL first.");
             }
 
-            if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            if (!KomgaProvider.IsValidBaseUrl(baseUrl))
             {
                 return Fail("The URL must start with http:// or https://, e.g. http://192.168.1.10:25600");
             }
@@ -109,7 +109,13 @@ namespace Emby.Okuzukey.Api
                     var email = Regex.Match(body, @"""email""\s*:\s*""([^""]*)""");
                     var message = "Connection OK - signed in to Komga" + (email.Success ? " as " + email.Groups[1].Value : string.Empty);
 
-                    var (booksStatus, booksBody) = await GetAsync(baseUrl + "/api/v1/books?size=1", apiKey, linkedCts.Token).ConfigureAwait(false);
+                    // Komga before 1.19 only knows the old book query.
+                    var (booksStatus, booksBody) = await GetAsync(baseUrl + "/api/v1/books/list?size=1", apiKey, linkedCts.Token, "{}").ConfigureAwait(false);
+                    if (booksStatus == 404 || booksStatus == 405)
+                    {
+                        (booksStatus, booksBody) = await GetAsync(baseUrl + "/api/v1/books?size=1", apiKey, linkedCts.Token).ConfigureAwait(false);
+                    }
+
                     var total = Regex.Match(booksBody ?? string.Empty, @"""totalElements""\s*:\s*(\d+)");
                     if (booksStatus >= 200 && booksStatus < 300 && total.Success)
                     {
@@ -141,10 +147,15 @@ namespace Emby.Okuzukey.Api
         /// Returns the status code and the body (read up to 1 MB - "users/me" and a one-book
         /// listing are tiny); for a redirect, the <c>Location</c> header instead of the body.
         /// </summary>
-        private static async Task<(int Status, string Body)> GetAsync(string url, string apiKey, CancellationToken cancellationToken)
+        private static async Task<(int Status, string Body)> GetAsync(string url, string apiKey, CancellationToken cancellationToken, string jsonBody = null)
         {
-            using (var message = new HttpRequestMessage(HttpMethod.Get, url))
+            using (var message = new HttpRequestMessage(jsonBody == null ? HttpMethod.Get : HttpMethod.Post, url))
             {
+                if (jsonBody != null)
+                {
+                    message.Content = new StringContent(jsonBody, System.Text.Encoding.UTF8, "application/json");
+                }
+
                 message.Headers.TryAddWithoutValidation("X-API-Key", apiKey);
                 using (var response = await Client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false))
                 {
