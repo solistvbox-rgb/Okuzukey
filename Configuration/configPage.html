@@ -42,8 +42,15 @@
             <input is="emby-input" type="password" id="KomgaApiKey" autocomplete="new-password" label="Komga API key" aria-label="Komga API key" />
             <div class="fieldDescription">
                 Generated in the Komga web UI (My Account → API Keys). Sent as the
-                <code>X-API-Key</code> request header.
+                <code>X-API-Key</code> request header. Stored encrypted and never shown again.
             </div>
+            <div id="KomgaKeyStatus" class="fieldDescription" style="font-weight:500;"></div>
+        </div>
+        <div class="checkboxContainer" id="RemoveKomgaApiKeyContainer" style="display:none;">
+            <label>
+                <input is="emby-checkbox" type="checkbox" id="RemoveKomgaApiKey" />
+                <span>Remove saved API key</span>
+            </label>
         </div>
         <div class="inputContainer">
             <button is="emby-button" type="button" id="btnTestKomga" class="raised emby-button">
@@ -52,6 +59,7 @@
             <div id="KomgaTestResult" class="fieldDescription" style="margin-top:.6em;font-weight:500;"></div>
             <div class="fieldDescription">
                 Tests the URL, API key and timeout as currently typed in the fields of this section (no need to save first).
+                If the API key field is empty, the saved key is used, but only for the saved URL.
             </div>
         </div>
         <div class="inputContainer">
@@ -106,6 +114,7 @@
     </div>
 
     <div>
+        <div id="SaveResult" class="fieldDescription" style="margin-bottom:.6em;font-weight:500;color:#e5484d;"></div>
         <button is="emby-button" type="submit" class="raised button-submit block emby-button">
             <span>Save</span>
         </button>

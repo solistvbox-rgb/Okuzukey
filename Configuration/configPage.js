@@ -10,18 +10,42 @@ define(['loading', 'emby-input', 'emby-button', 'emby-checkbox', 'emby-select'],
         function populateForm(config) {
             byId('EnableKomga').checked = config.EnableKomga;
             byId('KomgaBaseUrl').value = config.KomgaBaseUrl || '';
-            byId('KomgaApiKey').value = config.KomgaApiKey || '';
             byId('KomgaTimeoutSeconds').value = config.KomgaTimeoutSeconds || 30;
             byId('KomgaMaxConcurrentRequests').value = config.KomgaMaxConcurrentRequests || 4;
             byId('KomgaLibraryPathOnEmby').value = config.KomgaLibraryPathOnEmby || '';
             byId('KomgaLibraryPathOnKomga').value = config.KomgaLibraryPathOnKomga || '';
             byId('LoggingLevel').value = config.LoggingLevel || 'Normal';
+
+            // The saved API key is never put into the field, not even encrypted.
+            byId('KomgaApiKey').value = '';
+            byId('KomgaApiKey').disabled = false;
+            byId('RemoveKomgaApiKey').checked = false;
+        }
+
+        function showKeyStatus(status) {
+            var statusEl = byId('KomgaKeyStatus');
+            statusEl.style.color = status.IsUnreadable ? '#e5484d' : '';
+            statusEl.textContent = status.IsUnreadable
+                ? 'The saved API key can no longer be decrypted. Please enter it again.'
+                : (status.IsSaved ? 'An API key is saved. Leave the field empty to keep it.' : 'No API key saved.');
+            byId('RemoveKomgaApiKeyContainer').style.display = status.IsSaved ? '' : 'none';
+        }
+
+        // Emby's ApiClient rejects with the response; its body is the reason, e.g. from Plugin.UpdateConfiguration.
+        function showError(error, prefix) {
+            var fallback = 'No answer from the Emby server.';
+            var read = error && typeof error.text === 'function' ? error.text() : Promise.resolve(error && error.message);
+            return read.catch(function () { return fallback; }).then(function (text) {
+                loading.hide();
+                byId('SaveResult').textContent = '✗ ' + prefix + (text || fallback);
+            });
         }
 
         function applyFormToConfig(config) {
             config.EnableKomga = byId('EnableKomga').checked;
             config.KomgaBaseUrl = byId('KomgaBaseUrl').value;
-            config.KomgaApiKey = byId('KomgaApiKey').value;
+            config.KomgaApiKey = byId('KomgaApiKey').value; // empty: the server keeps the saved key
+            config.RemoveKomgaApiKey = byId('RemoveKomgaApiKey').checked;
 
             var timeoutValue = Number.parseInt(byId('KomgaTimeoutSeconds').value, 10);
             config.KomgaTimeoutSeconds = Number.isNaN(timeoutValue) || timeoutValue <= 0 ? 30 : Math.min(timeoutValue, 300);
@@ -38,13 +62,24 @@ define(['loading', 'emby-input', 'emby-button', 'emby-checkbox', 'emby-select'],
 
         function loadConfig() {
             loading.show();
-            ApiClient.getPluginConfiguration(pluginUniqueId).then(function (config) {
-                populateForm(config);
+            byId('SaveResult').textContent = '';
+            Promise.all([
+                ApiClient.getPluginConfiguration(pluginUniqueId),
+                ApiClient.getJSON(ApiClient.getUrl('Okuzukey/KomgaKeyStatus', { t: Date.now() }))
+            ]).then(function (results) {
+                populateForm(results[0]);
+                showKeyStatus(results[1]);
                 loading.hide();
-            }, function () {
-                loading.hide();
+            }).catch(function (error) {
+                showError(error, 'The settings could not be loaded: ');
             });
         }
+
+        byId('RemoveKomgaApiKey').addEventListener('change', function () {
+            var field = byId('KomgaApiKey');
+            field.disabled = this.checked;
+            if (this.checked) { field.value = ''; }
+        });
 
         page.querySelector('#btnTestKomga').addEventListener('click', function () {
             var resultEl = byId('KomgaTestResult');
@@ -90,19 +125,18 @@ define(['loading', 'emby-input', 'emby-button', 'emby-checkbox', 'emby-select'],
             }
 
             loading.show();
+            byId('SaveResult').textContent = '';
 
             ApiClient.getPluginConfiguration(pluginUniqueId).then(function (config) {
                 applyFormToConfig(config);
                 ApiClient.updatePluginConfiguration(pluginUniqueId, config).then(function (result) {
                     Dashboard.processPluginConfigurationUpdateResult(result);
-                }, function () {
-                    loading.hide();
-                    var resultEl = byId('KomgaTestResult');
-                    resultEl.style.color = '#e5484d';
-                    resultEl.textContent = '✗ The settings could not be saved. Please try again.';
+                    loadConfig();
+                }, function (error) {
+                    showError(error, '');
                 });
-            }, function () {
-                loading.hide();
+            }, function (error) {
+                showError(error, 'The settings were not saved: ');
             });
 
             return false;

@@ -104,7 +104,23 @@ large library).
 - Markup is stripped from all text fields (title, description, genres, tags, people).
 - Covers are only delivered if they really are JPEG, PNG, GIF, WebP or BMP images (no SVG).
 - Cover proxy URLs are signed, so they cannot be used to open arbitrary files or Komga IDs.
-- The Komga API key is only sent to the configured server; redirects are not followed.
+- The Komga API key is only sent to the configured server; redirects are not followed. If you change
+  the server URL, you have to enter the API key again.
+
+**How the Komga API key is stored**
+
+The API key is stored encrypted (AES-256) in the plugin's configuration file, and the settings page never
+shows it again. The encryption key is a random file of its own: `data/Okuzukey/secret.key` in Emby's
+program data folder.
+
+- **Protected:** somebody who only gets the configuration file (e.g. because you posted it) cannot read
+  the API key.
+- **Not protected:** somebody who can read the whole Emby data folder, or a backup of it, has both files
+  and can still get the API key.
+- A key saved by version 1.0.2.3 or older is encrypted automatically at the first start. Copies of the
+  configuration file made before that still contain it in plain text. If you shared one, create a new API
+  key in Komga and delete the old one.
+- If `secret.key` is lost or damaged, or if you go back to version 1.0.2.3 or older, enter the API key again.
 
 ## Building
 
@@ -120,7 +136,8 @@ that Emby Server itself ships (both the version in Emby 4.10 and the newer one i
 
 ## Uninstalling
 
-Uninstall via *Dashboard → Advanced → Plugins*. The plugin's saved settings are removed as well.
+Uninstall via *Dashboard → Advanced → Plugins*. The plugin's saved settings and
+`secret.key` are removed as well.
 
 ## Feedback
 

@@ -33,7 +33,8 @@ namespace Emby.Okuzukey.Api
     /// <summary>
     /// Emby-hosted endpoint behind the plugin settings page's "Test connection" button. Tests the
     /// values currently typed into the form (not the saved configuration), so a URL/API key can be
-    /// verified <em>before</em> saving. Admin-only. Deliberately independent of
+    /// verified <em>before</em> saving. Without an API key the saved one is used, but only for the
+    /// saved URL. Admin-only. Deliberately independent of
     /// <c>KomgaHttpClient</c> (no circuit breaker, no concurrency gate, no admin dialog): a manual
     /// test must always really try, and must not trip or reset the scan-time protections.
     /// </summary>
@@ -59,9 +60,26 @@ namespace Emby.Okuzukey.Api
                 return Fail("The URL must start with http:// or https://, e.g. http://192.168.1.10:25600");
             }
 
-            if (apiKey.Length == 0)
+            // An encrypted value comes from Emby's plugin configuration API, never from a user.
+            if (apiKey.Length == 0 || SecretProtector.IsProtected(apiKey))
             {
-                return Fail("Please enter the Komga API key first.");
+                var config = Plugin.Instance.Configuration;
+                if (string.IsNullOrWhiteSpace(config.KomgaApiKey))
+                {
+                    return Fail("Please enter the Komga API key first.");
+                }
+
+                // Otherwise a test of another address would send the saved key there in plain text.
+                if (!KomgaApiKey.IsSameAddress(baseUrl, config.KomgaBaseUrl))
+                {
+                    return Fail("The URL differs from the saved one. Please enter the API key again to test it.");
+                }
+
+                apiKey = KomgaApiKey.Read(config);
+                if (apiKey == null)
+                {
+                    return Fail(KomgaApiKey.UnreadableText);
+                }
             }
 
             var timeoutSeconds = request.TimeoutSeconds > 0 ? Math.Min(request.TimeoutSeconds, 30) : 10;

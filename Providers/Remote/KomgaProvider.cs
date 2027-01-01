@@ -176,7 +176,23 @@ namespace Emby.Okuzukey.Providers.Remote
         /// </summary>
         private void ReportKomgaNotEnabled()
         {
-            if (AdminNotifier.KomgaNotEnabled())
+            if (Plugin.IsUninstalling)
+            {
+                return;
+            }
+
+            var config = Plugin.Instance?.Configuration;
+            var unreadable = config != null && config.EnableKomga && KomgaApiKey.IsUnreadable(config);
+            if (!AdminNotifier.KomgaNotEnabled(unreadable))
+            {
+                return;
+            }
+
+            if (unreadable)
+            {
+                _logger.Warn("[Okuzukey] {0} Komga data is skipped.", KomgaApiKey.UnreadableText);
+            }
+            else
             {
                 _logger.Warn("[Okuzukey] Komga is selected as a provider in a library, but the Komga provider is disabled or not fully configured (URL/API key missing, or URL without http:// or https://) in the plugin settings; Komga data is skipped.");
             }
@@ -530,7 +546,7 @@ namespace Emby.Okuzukey.Providers.Remote
         /// <summary>
         /// Reads and validates the Komga settings from the plugin configuration. Returns
         /// <c>false</c> (only logged at debug level, since this is a normal configuration state)
-        /// if Komga is disabled or the URL/API key are not both set.
+        /// if Komga is disabled, the URL/API key are not both set, or the saved API key cannot be decrypted.
         /// </summary>
         internal static bool TryGetSettings(out string baseUrl, out string apiKey, out int timeoutSeconds)
         {
@@ -544,7 +560,7 @@ namespace Emby.Okuzukey.Providers.Remote
                 return false;
             }
 
-            if (string.IsNullOrWhiteSpace(config.KomgaBaseUrl) || string.IsNullOrWhiteSpace(config.KomgaApiKey))
+            if (string.IsNullOrWhiteSpace(config.KomgaBaseUrl))
             {
                 return false;
             }
@@ -555,7 +571,12 @@ namespace Emby.Okuzukey.Providers.Remote
                 return false;
             }
 
-            apiKey = config.KomgaApiKey.Trim();
+            apiKey = KomgaApiKey.Read(config);
+            if (apiKey == null)
+            {
+                return false;
+            }
+
             timeoutSeconds = config.KomgaTimeoutSeconds > 0 ? Math.Min(config.KomgaTimeoutSeconds, MaxTimeoutSeconds) : 30;
             return true;
         }

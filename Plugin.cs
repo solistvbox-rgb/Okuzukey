@@ -70,6 +70,17 @@ namespace Emby.Okuzukey
         public static Plugin Instance { get; private set; }
 
         /// <summary>
+        /// Set as soon as Emby uninstalls the plugin. It stays loaded until the next restart; from then on
+        /// nothing is written anymore, so no settings or key file are left behind.
+        /// </summary>
+        public static bool IsUninstalling { get; private set; }
+
+        private static readonly object SaveLock = new object();
+
+        /// <summary>The key file of <see cref="Helpers.SecretProtector"/>, deliberately not next to the configuration XML.</summary>
+        internal string SecretKeyFilePath => Path.Combine(ApplicationPaths.DataPath, "Okuzukey", "secret.key");
+
+        /// <summary>
         /// Used by <c>Api/KomgaImageApi.cs</c> to build the plugin's own image-proxy URL
         /// (<see cref="IServerApplicationHost.GetLocalApiUrl(System.Threading.CancellationToken)"/>).
         /// </summary>
@@ -121,13 +132,40 @@ namespace Emby.Okuzukey
         /// Saving the settings (new URL/API key, or just ticking "Enable Komga provider") closes the
         /// Komga circuit breaker at once instead of leaving requests paused until its cooldown ends,
         /// and drops the cached Komga book listing, which a new URL/API key/path mapping makes stale.
+        /// The API key is handled by <see cref="Helpers.KomgaApiKey.ApplySaveRules"/>, which can refuse the new settings.
         /// </summary>
         public override void UpdateConfiguration(BasePluginConfiguration configuration)
         {
-            base.UpdateConfiguration(configuration);
+            lock (SaveLock)
+            {
+                if (IsUninstalling)
+                {
+                    throw new ArgumentException("The settings were not saved: Okuzukey was uninstalled. Please restart Emby.");
+                }
+
+                if (configuration is PluginConfiguration updated)
+                {
+                    Helpers.KomgaApiKey.ApplySaveRules(updated, Configuration);
+                }
+
+                base.UpdateConfiguration(configuration);
+            }
+
             Helpers.KomgaHttpClient.ResetCircuit();
             Helpers.AdminNotifier.ResetNotEnabledNotice();
             Providers.Remote.KomgaProvider.ClearBookListCache();
+        }
+
+        /// <inheritdoc />
+        public override void SaveConfiguration()
+        {
+            lock (SaveLock)
+            {
+                if (!IsUninstalling)
+                {
+                    base.SaveConfiguration();
+                }
+            }
         }
 
         /// <summary>
@@ -168,23 +206,37 @@ namespace Emby.Okuzukey
         /// <summary>
         /// Emby only deletes the plugin DLL itself on uninstall, not its saved configuration
         /// XML (<c>plugins/configurations/Emby.Okuzukey.xml</c>, with the Komga settings and logging
-        /// level, would be left behind as an orphan). This plugin writes no other files of its own (no on-disk cache/storage), so deleting the
-        /// configuration XML is all that is needed here.
+        /// level, would be left behind as an orphan). The only other file of this plugin is the key file
+        /// (<see cref="SecretKeyFilePath"/>).
         /// </summary>
         public override void OnUninstalling()
         {
             base.OnUninstalling();
 
-            try
+            lock (SaveLock)
             {
-                if (File.Exists(ConfigurationFilePath))
+                IsUninstalling = true;
+
+                try
                 {
-                    File.Delete(ConfigurationFilePath);
+                    if (File.Exists(ConfigurationFilePath))
+                    {
+                        File.Delete(ConfigurationFilePath);
+                    }
                 }
-            }
-            catch
-            {
-                // Best-effort - must never block the actual uninstall.
+                catch
+                {
+                    // Best-effort - must never block the actual uninstall.
+                }
+
+                try
+                {
+                    Helpers.SecretProtector.DeleteKey();
+                }
+                catch
+                {
+                    // Best-effort, as above.
+                }
             }
         }
     }

@@ -1,3 +1,4 @@
+using System.Xml.Serialization;
 using MediaBrowser.Model.Plugins;
 
 namespace Emby.Okuzukey.Configuration
@@ -43,9 +44,15 @@ namespace Emby.Okuzukey.Configuration
 
         /// <summary>
         /// Komga API key (generated in the Komga web UI under user settings), sent as the
-        /// <c>X-API-Key</c> header on every request.
+        /// <c>X-API-Key</c> header on every request. Stored encrypted; read it with
+        /// <see cref="Helpers.KomgaApiKey.Read"/>. When the settings are saved, an empty value keeps the
+        /// saved key (see <see cref="Helpers.KomgaApiKey.ApplySaveRules"/>).
         /// </summary>
         public string KomgaApiKey { get; set; }
+
+        /// <summary>Set by the settings page to delete the saved API key. Never stored.</summary>
+        [XmlIgnore]
+        public bool RemoveKomgaApiKey { get; set; }
 
         /// <summary>
         /// Timeout in seconds for a single request to the Komga server (headers and body). Values

@@ -12,9 +12,9 @@
     <Description>Okuzukey – modular metadata plugin for books, comics, manga and light novels for Emby Server.</Description>
     <Copyright>Copyright © SoliFlix</Copyright>
 
-    <Version>1.0.2.3</Version>
-    <AssemblyVersion>1.0.2.3</AssemblyVersion>
-    <FileVersion>1.0.2.3</FileVersion>
+    <Version>1.0.2.4</Version>
+    <AssemblyVersion>1.0.2.4</AssemblyVersion>
+    <FileVersion>1.0.2.4</FileVersion>
 
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>

@@ -31,12 +31,19 @@ namespace Emby.Okuzukey.Helpers
         /// once until the settings are saved again or the server restarts; the opposite case (enabled
         /// here, not selected in the library) never reaches the provider and is deliberately silent.
         /// </summary>
+        /// <param name="apiKeyUnreadable">Komga is enabled, but the saved API key cannot be decrypted.</param>
         /// <returns><c>true</c> if this call sent the notification (first time since the last reset).</returns>
-        public static bool KomgaNotEnabled()
+        public static bool KomgaNotEnabled(bool apiKeyUnreadable)
         {
             if (System.Threading.Interlocked.Exchange(ref _notEnabledReported, 1) != 0)
             {
                 return false;
+            }
+
+            if (apiKeyUnreadable)
+            {
+                Send("Okuzukey - Komga API key needed", KomgaApiKey.UnreadableText + " Komga metadata/covers are skipped until then.");
+                return true;
             }
 
             Send(
